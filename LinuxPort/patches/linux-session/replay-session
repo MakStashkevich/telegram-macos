@@ -1,0 +1,7 @@
+set -eu
+test -f /work/ios/third-party/mtproto-engine/target/debug/libmtproto_engine_ffi.a
+bash /log/sessionprep
+python3 /log/keyextract.py
+cd /work/ios/submodules/TelegramCore
+sed -i 's/@objc func mtProto/func mtProto/g' Sources/Network/MtProtoKitEngine.swift
+touch Package.swift

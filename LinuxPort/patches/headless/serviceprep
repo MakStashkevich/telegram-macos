@@ -1,0 +1,39 @@
+set -eu
+cd /work/ios/submodules
+cp /log/{Requests,AuthPort}.swift MtProtoKit/Linux/
+python3 - <<'PY'
+from pathlib import Path
+p=Path('MtProtoKit/Linux/Context.swift')
+t=Path('/log/Context.swift').read_text().replace('NSNull.self','NSNull.self,MTDatacenterAuthInfo.self').replace('store = newValue','store = newValue\n                auth = store?.dictionary(forKey:"datacenterAuthInfoById",group:"persistent") ?? [:]')
+t=t.replace('    private var store:', '''    public var dispatchRequest:MTRequestMessageService.DispatchRequest?
+    public var requestAuthorization:((Int,Bool,MTDatacenterAuthInfoSelector,Bool)->Void)?
+    public var requestToken:((Int,Any?,Int)->Void)?
+    public var discoverBackup:(()->Void)?
+    private var auth=[AnyHashable:Any]()
+    private func authIndex(_ id:Int,_ selector:MTDatacenterAuthInfoSelector)->NSNumber {
+        NSNumber(value:Int64(id) | (Int64(selector.rawValue)<<32))
+    }
+    public func authInfoForDatacenter(withId id:Int,selector:MTDatacenterAuthInfoSelector)->MTDatacenterAuthInfo? {
+        Self.queue.sync {auth[authIndex(id,selector)] as? MTDatacenterAuthInfo}
+    }
+    public func updateAuthInfoForDatacenter(withId id:Int,authInfo:MTDatacenterAuthInfo?,selector:MTDatacenterAuthInfoSelector) {
+        Self.queue.sync {
+            auth[authIndex(id,selector)]=authInfo
+            store?.setObject(auth as NSDictionary,forKey:"datacenterAuthInfoById",group:"persistent")
+        }
+    }
+    public func authInfoForDatacenter(withIdRequired id:Int,isCdn:Bool,selector:MTDatacenterAuthInfoSelector,allowUnboundEphemeralKeys:Bool) {
+        requestAuthorization?(id,isCdn,selector,allowUnboundEphemeralKeys)
+    }
+    public func authTokenForDatacenter(withIdRequired id:Int,authToken:Any?,masterDatacenterId:Int) {
+        requestToken?(id,authToken,masterDatacenterId)
+    }
+    public func beginExplicitBackupAddressDiscovery() { discoverBackup?() }
+    public private(set) var verification:((String)->MTSignal)?
+    public private(set) var recaptcha:((String,String)->MTSignal)?
+    public func setExternalRequestVerification(_ callback:@escaping(String)->MTSignal) {verification=callback}
+    public func setExternalRecaptchaRequestVerification(_ callback:@escaping(String,String)->MTSignal) {recaptcha=callback}
+    private var store:''')
+p.write_text(t)
+PY
+bash /log/headcipher

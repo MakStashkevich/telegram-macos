@@ -1,0 +1,21 @@
+set -eu
+cd /work/ios/submodules/MtProtoKit
+mkdir -p CEngine
+cat >CEngine/module.modulemap <<'MAP'
+module CEngine [system] { header "shim.h" export * }
+MAP
+echo '#include "../../../third-party/mtproto-engine/crates/mtproto-ffi/include/mtproto_engine.h"' >CEngine/shim.h
+cat >Package.swift <<'SW'
+// swift-tools-version:5.9
+import PackageDescription
+import Foundation
+let engine = URL(fileURLWithPath:#filePath).deletingLastPathComponent().appendingPathComponent("../../third-party/mtproto-engine/target/debug/libmtproto_engine_ffi.a").standardizedFileURL.path
+let package = Package(name:"MtProtoKit",products:[.library(name:"MtProtoKit",targets:["MtProtoKit"])],
+ dependencies:[.package(path:"../CryptoUtils"),.package(path:"../EncryptionProvider")],targets:[
+.systemLibrary(name:"CZ",path:"CZ"),
+.systemLibrary(name:"CEngine",path:"CEngine"),
+.target(name:"MtProtoKit",dependencies:["CZ","CryptoUtils","EncryptionProvider","CEngine"],path:"Linux", linkerSettings:[.unsafeFlags([engine]),.linkedLibrary("m")]),
+.testTarget(name:"PortableTests",dependencies:["MtProtoKit"],path:"LinuxTests")])
+SW
+cp /log/{Context,Session}.swift Linux/
+cp /log/SessionTests.swift LinuxTests/

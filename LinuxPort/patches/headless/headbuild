@@ -1,0 +1,6 @@
+set -eu
+python3 /log/headpass.py
+cp /log/LinuxPort.swift /work/ios/submodules/TelegramCore/Sources/
+touch /work/ios/submodules/TelegramCore/Package.swift
+export CC=/usr/bin/clang-17
+bash /log/core-deps

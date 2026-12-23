@@ -1,0 +1,740 @@
+diff --git a/packages/ChatInputPanel/Sources/ChatInputPanel/ChatInputStagedFilesView.swift b/packages/ChatInputPanel/Sources/ChatInputPanel/ChatInputStagedFilesView.swift
+index 04326d92..41cf00e4 100644
+--- a/packages/ChatInputPanel/Sources/ChatInputPanel/ChatInputStagedFilesView.swift
++++ b/packages/ChatInputPanel/Sources/ChatInputPanel/ChatInputStagedFilesView.swift
+@@ -3,7 +3,7 @@ import ImageDecodeXPC
+ import DocumentXPC
+ import ImageIO
+ import QuickLookThumbnailing
+-import PlatformServices
++import PlatformMac
+ import TelegramTheme
+ import ChatModeTypes
+ import TelegramCore
+diff --git a/packages/FeatureScreensUI/Sources/FeatureScreensUI/NotificationsCore/NotificationListener.swift b/packages/FeatureScreensUI/Sources/FeatureScreensUI/NotificationsCore/NotificationListener.swift
+index c9fb3c8c..bfa056cd 100644
+--- a/packages/FeatureScreensUI/Sources/FeatureScreensUI/NotificationsCore/NotificationListener.swift
++++ b/packages/FeatureScreensUI/Sources/FeatureScreensUI/NotificationsCore/NotificationListener.swift
+@@ -2,7 +2,7 @@ import CoreGraphics
+ import Emoji
+ import Foundation
+ import FoundationUtils
+-import PlatformServices
++import PlatformMac
+ import HiddenChats
+ import InAppSettings
+ import ChatModeTypes
+@@ -376,7 +376,7 @@ public final class NotificationListener {
+                             notification.title = title
+                             notification.body = text as String
+                             notification.subtitle = subText
+-                            notification.image = presentation.photo(images[message.id], screenLocked: screenIsLocked)
++                            notification.image = presentation.photo(images[message.id], screenLocked: screenIsLocked).map(MacBitmap.init)
+                             notification.categoryIdentifier = hasReplyButton ? "reply" : nil
+                             notification.hasActionButton = !message.wasScheduled
+                             notification.dismissButtonTitle = L.notification.markAsRead
+@@ -497,7 +497,7 @@ public final class NotificationListener {
+                 if self.activeAccounts.accounts.count > 1 && !screenIsLocked { title += " → \(accountPeer.addressName ?? accountPeer.displayTitle)" }
+                 var notification = PlatformNotificationRequest(identifier: NotificationKey.deliveredStory(story.peer.id, accountId: account.id), title: title,
+                                                                body: hidden ? L.notification.storyHidden : L.notification.storyPosted,
+-                                                               image: hidden ? nil : images[story.peer.id], hasActionButton: false)
++                                                               image: hidden ? nil : images[story.peer.id].map(MacBitmap.init), hasActionButton: false)
+                 if #available(macOS 10.14, *), !screenIsLocked {
+                     switch inAppSettings.tone {
+                     case .none: notification.soundName = nil
+diff --git a/packages/PlatformMac/Sources/PlatformLoom/LoomGlass.swift b/packages/PlatformMac/Sources/PlatformLoom/LoomGlass.swift
+index e07b344f..e83687ff 100644
+--- a/packages/PlatformMac/Sources/PlatformLoom/LoomGlass.swift
++++ b/packages/PlatformMac/Sources/PlatformLoom/LoomGlass.swift
+@@ -43,7 +43,7 @@ private extension PlatformGlassStyle {
+          _ force: PlatformGlassAppearance?, _ tint: CGColor?, _ blur: Bool) {
+         let background = force == .forceDark ? palette.darkBackground : force == .forceLight ? palette.lightBackground : palette.background
+         self.init(cornerRadius: radius, hasShadow: shadow, hasBorder: border, tintAlpha: alpha,
+-                  forceAppearance: force, customTint: tint, forceBlur: blur, background: background.cgColor,
++                  forceAppearance: force, customTint: tint.flatMap(PlatformGlassColor.init), forceBlur: blur, background: PlatformGlassColor(background.cgColor) ?? PlatformGlassColor(red: 0, green: 0, blue: 0, alpha: 0),
+                   dark: palette.appearance.glassAppearance == .forceDark, darkBorder: palette.isDark)
+     }
+ 
+diff --git a/packages/PlatformMac/Sources/PlatformMac/Glass/MacGlassSurface.swift b/packages/PlatformMac/Sources/PlatformMac/Glass/MacGlassSurface.swift
+index 6907cf54..f6d79072 100644
+--- a/packages/PlatformMac/Sources/PlatformMac/Glass/MacGlassSurface.swift
++++ b/packages/PlatformMac/Sources/PlatformMac/Glass/MacGlassSurface.swift
+@@ -197,10 +197,10 @@ public class MacGlassSurface: GlassContentView, PlatformGlassSurface {
+         hasShadow = style.hasShadow
+         hasBorder = style.hasBorder
+         tintAlpha = style.tintAlpha
+-        customTint = style.customTint.flatMap { NSColor(cgColor: $0) }
++        customTint = style.customTint.flatMap { NSColor(cgColor: $0.cgColor) }
+         forceBlur = style.forceBlur
+         forceAppearance = style.forceAppearance ?? (style.dark ? .forceDark : .forceLight)
+-        background = style.background
++        background = style.background.cgColor
+         darkBorder = style.darkBorder
+         super.init(frame: .zero)
+         rebuildEffectView()
+@@ -208,13 +208,13 @@ public class MacGlassSurface: GlassContentView, PlatformGlassSurface {
+ 
+     public func update(_ style: PlatformGlassStyle) {
+         forceBlur = style.forceBlur
+-        background = style.background
++        background = style.background.cgColor
+         darkBorder = style.darkBorder
+         cornerRadius = style.cornerRadius
+         hasShadow = style.hasShadow
+         hasBorder = style.hasBorder
+         tintAlpha = style.tintAlpha
+-        let tint = style.customTint.flatMap { NSColor(cgColor: $0) }
++        let tint = style.customTint.flatMap { NSColor(cgColor: $0.cgColor) }
+         if customTint != tint { customTint = tint }
+         let appearance = style.forceAppearance ?? (style.dark ? PlatformGlassAppearance.forceDark : .forceLight)
+         if forceAppearance != appearance { forceAppearance = appearance }
+@@ -458,3 +458,14 @@ enum GlassLayoutEngineHost {
+         #endif
+     }
+ }
++
++public extension PlatformGlassColor {
++    init?(_ color: CGColor) {
++        guard let rgba = NSColor(cgColor: color)?.usingColorSpace(.extendedSRGB) else { return nil }
++        self.init(red: rgba.redComponent, green: rgba.greenComponent, blue: rgba.blueComponent, alpha: rgba.alphaComponent)
++    }
++
++    var cgColor: CGColor {
++        NSColor(srgbRed: red, green: green, blue: blue, alpha: alpha).cgColor
++    }
++}
+diff --git a/packages/PlatformMac/Sources/PlatformMac/MacApplication.swift b/packages/PlatformMac/Sources/PlatformMac/MacApplication.swift
+index 27d9757e..fab77ba9 100644
+--- a/packages/PlatformMac/Sources/PlatformMac/MacApplication.swift
++++ b/packages/PlatformMac/Sources/PlatformMac/MacApplication.swift
+@@ -2,13 +2,17 @@ import AppKit
+ import PlatformServices
+ 
+ extension NSImage: PlatformApplicationIcon {
+-    public func bitmap(pixelSize: CGSize) -> CGImage? {
++    public func platformBitmap(pixelSize: CGSize) -> PlatformBitmap? {
+         var rect = CGRect(origin: .zero, size: pixelSize)
+-        return cgImage(forProposedRect: &rect, context: nil, hints: nil)
++        return cgImage(forProposedRect: &rect, context: nil, hints: nil).map(MacBitmap.init)
+     }
+ }
+ 
+ public extension PlatformApplicationIcon {
++    func bitmap(pixelSize: CGSize) -> CGImage? {
++        platformBitmap(pixelSize: pixelSize)?.nativeBitmap
++    }
++
+     var nativeImage: NSImage? {
+         if let image = self as? NSImage { return image }
+         return bitmap(pixelSize: size).map { NSImage(cgImage: $0, size: size) }
+diff --git a/packages/PlatformMac/Sources/PlatformMac/MacBitmap.swift b/packages/PlatformMac/Sources/PlatformMac/MacBitmap.swift
+new file mode 100644
+index 00000000..77c48838
+--- /dev/null
++++ b/packages/PlatformMac/Sources/PlatformMac/MacBitmap.swift
+@@ -0,0 +1,43 @@
++import AppKit
++import PlatformServices
++
++public struct MacBitmap: PlatformBitmap {
++    let image: CGImage
++
++    public init(_ image: CGImage) { self.image = image }
++
++    public var width: Int { image.width }
++    public var height: Int { image.height }
++
++    public func pixels() -> PlatformPixels? {
++        guard width > 0, height > 0, width <= Int.max / 4 / height,
++              let space = CGColorSpace(name: CGColorSpace.sRGB),
++              let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
++                                      bytesPerRow: width * 4, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
++              let data = context.data else { return nil }
++        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
++        return PlatformPixels(width: width, height: height, premultipliedSRGBA8: Data(bytes: data, count: width * height * 4))
++    }
++}
++
++extension PlatformBitmap {
++    var nativeBitmap: CGImage? {
++        if let native = self as? MacBitmap { return native.image }
++        guard let pixels = pixels(), let space = CGColorSpace(name: CGColorSpace.sRGB),
++              let provider = CGDataProvider(data: pixels.premultipliedSRGBA8 as CFData) else { return nil }
++        return CGImage(width: pixels.width, height: pixels.height, bitsPerComponent: 8, bitsPerPixel: 32,
++                       bytesPerRow: pixels.width * 4, space: space,
++                       bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
++                       provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
++    }
++}
++
++public extension PlatformWorkspace {
++    func iconImage(forFile path: String, pixelSize: CGSize) -> CGImage? {
++        iconBitmap(forFile: path, pixelSize: pixelSize)?.nativeBitmap
++    }
++
++    func iconImage(forFileExtension ext: String, pixelSize: CGSize) -> CGImage? {
++        iconBitmap(forFileExtension: ext, pixelSize: pixelSize)?.nativeBitmap
++    }
++}
+diff --git a/packages/PlatformMac/Sources/PlatformMac/MacNotifications.swift b/packages/PlatformMac/Sources/PlatformMac/MacNotifications.swift
+index 87512788..02ecfdd0 100644
+--- a/packages/PlatformMac/Sources/PlatformMac/MacNotifications.swift
++++ b/packages/PlatformMac/Sources/PlatformMac/MacNotifications.swift
+@@ -99,7 +99,7 @@ final class MacNotifications: NSObject, PlatformNotifications, NSUserNotificatio
+             notification.informativeText = request.body
+             notification.soundName = request.soundName == PlatformNotificationRequest.defaultSoundName ? NSUserNotificationDefaultSoundName : request.soundName
+             notification.userInfo = request.userInfo
+-            notification.contentImage = request.image.flatMap(MacNotifications.imageData).flatMap(NSImage.init(data:))
++            notification.contentImage = request.image?.nativeBitmap.flatMap(MacNotifications.imageData).flatMap(NSImage.init(data:))
+             notification.hasReplyButton = hasReply(request.categoryIdentifier)
+             notification.hasActionButton = request.hasActionButton
+             if let title = request.dismissButtonTitle {
+@@ -127,7 +127,7 @@ final class MacNotifications: NSObject, PlatformNotifications, NSUserNotificatio
+         if !request.userInfo.isEmpty {
+             content.userInfo = request.userInfo
+         }
+-        if let data = request.image.flatMap(MacNotifications.imageData), let attachment = MacNotifications.imageAttachment(data) {
++        if let data = request.image?.nativeBitmap.flatMap(MacNotifications.imageData), let attachment = MacNotifications.imageAttachment(data) {
+             content.attachments = [attachment]
+         }
+         let nativeRequest = UNNotificationRequest(identifier: request.identifier, content: content, trigger: nil)
+diff --git a/packages/PlatformMac/Sources/PlatformMac/MacPasteboard.swift b/packages/PlatformMac/Sources/PlatformMac/MacPasteboard.swift
+index 9f150ceb..64ae9810 100644
+--- a/packages/PlatformMac/Sources/PlatformMac/MacPasteboard.swift
++++ b/packages/PlatformMac/Sources/PlatformMac/MacPasteboard.swift
+@@ -70,10 +70,12 @@ final class MacPasteboard: PlatformPasteboard {
+         return pasteboard.writeObjects(urls.map { $0 as NSURL })
+     }
+ 
+-    func write(fileURLs: [URL], images: [CGImage]) -> Bool {
++    func write(fileURLs: [URL], images bitmaps: [PlatformBitmap]) -> Bool {
++        let images = bitmaps.compactMap { $0.nativeBitmap }
++        guard images.count == bitmaps.count else { return false }
+         pasteboard.clearContents()
+-        let images = images.map { NSImage(cgImage: $0, size: NSSize(width: $0.width, height: $0.height)) }
+-        return pasteboard.writeObjects(fileURLs.map { $0 as NSURL } + images)
++        let nativeImages = images.map { NSImage(cgImage: $0, size: NSSize(width: $0.width, height: $0.height)) }
++        return pasteboard.writeObjects(fileURLs.map { $0 as NSURL } + nativeImages)
+     }
+ }
+ 
+@@ -85,6 +87,10 @@ extension PlatformPasteboardItem {
+ }
+ 
+ public extension PlatformPasteboard {
++    @discardableResult func write(fileURLs: [URL], images: [CGImage]) -> Bool {
++        write(fileURLs: fileURLs, images: images.map(MacBitmap.init))
++    }
++
+     @discardableResult func write(fileURL: URL, image: NSImage) -> Bool {
+         if let board = (self as? MacPasteboard)?.pasteboard {
+             board.clearContents()
+diff --git a/packages/PlatformMac/Sources/PlatformMac/MacScreens.swift b/packages/PlatformMac/Sources/PlatformMac/MacScreens.swift
+index 16d8b137..0187b7bf 100644
+--- a/packages/PlatformMac/Sources/PlatformMac/MacScreens.swift
++++ b/packages/PlatformMac/Sources/PlatformMac/MacScreens.swift
+@@ -2,6 +2,10 @@ import AppKit
+ import PlatformServices
+ 
+ public extension PlatformScreen {
++    var colorSpace: CGColorSpace? {
++        colorProfile.flatMap { CGColorSpace(iccData: $0 as CFData) } ?? nativeScreen?.colorSpace?.cgColorSpace
++    }
++
+     var nativeScreen: NSScreen? { MacScreens.screen(for: self) }
+ }
+ 
+@@ -36,7 +40,7 @@ final class MacScreens: PlatformScreens {
+         }
+         return PlatformScreen(displayID: displayID(of: screen), frame: screen.frame, visibleFrame: screen.visibleFrame,
+                               backingScaleFactor: screen.backingScaleFactor, safeAreaInsets: insets, maximumFramesPerSecond: framesPerSecond,
+-                              maximumPotentialExtendedDynamicRangeColorComponentValue: headroom, colorSpace: screen.colorSpace?.cgColorSpace)
++                              maximumPotentialExtendedDynamicRangeColorComponentValue: headroom, colorProfile: screen.colorSpace?.iccProfileData)
+     }
+ 
+     static func screen(for value: PlatformScreen) -> NSScreen? {
+diff --git a/packages/PlatformMac/Sources/PlatformMac/MacWorkspace.swift b/packages/PlatformMac/Sources/PlatformMac/MacWorkspace.swift
+index 08dd443c..99b88860 100644
+--- a/packages/PlatformMac/Sources/PlatformMac/MacWorkspace.swift
++++ b/packages/PlatformMac/Sources/PlatformMac/MacWorkspace.swift
+@@ -47,17 +47,12 @@ final class MacWorkspace: PlatformWorkspace, PlatformAccessibility {
+     func urlForApplication(withBundleIdentifier bundleIdentifier: String) -> URL? { workspace.urlForApplication(withBundleIdentifier: bundleIdentifier) }
+ 
+     func urlForApplication(toOpen url: URL) -> URL? { workspace.urlForApplication(toOpen: url) }
+-    func iconImage(forFile path: String, pixelSize: CGSize) -> CGImage? {
+-        return MacWorkspace.cgImage(workspace.icon(forFile: path), pixelSize: pixelSize)
++    func iconBitmap(forFile path: String, pixelSize: CGSize) -> PlatformBitmap? {
++        return workspace.icon(forFile: path).platformBitmap(pixelSize: pixelSize)
+     }
+ 
+-    func iconImage(forFileExtension fileExtension: String, pixelSize: CGSize) -> CGImage? {
+-        return MacWorkspace.cgImage(workspace.icon(forFileType: fileExtension), pixelSize: pixelSize)
+-    }
+-
+-    private static func cgImage(_ icon: NSImage, pixelSize: CGSize) -> CGImage? {
+-        var rect = CGRect(origin: .zero, size: pixelSize)
+-        return icon.cgImage(forProposedRect: &rect, context: nil, hints: nil)
++    func iconBitmap(forFileExtension fileExtension: String, pixelSize: CGSize) -> PlatformBitmap? {
++        return workspace.icon(forFileType: fileExtension).platformBitmap(pixelSize: pixelSize)
+     }
+ 
+     func recycle(_ urls: [URL], completion: (([URL: URL], Error?) -> Void)?) {
+diff --git a/packages/PlatformMac/Tests/PlatformMacTests/MacBitmapTests.swift b/packages/PlatformMac/Tests/PlatformMacTests/MacBitmapTests.swift
+new file mode 100644
+index 00000000..099d5307
+--- /dev/null
++++ b/packages/PlatformMac/Tests/PlatformMacTests/MacBitmapTests.swift
+@@ -0,0 +1,22 @@
++import AppKit
++import XCTest
++@testable import PlatformMac
++
++final class MacBitmapTests: XCTestCase {
++    func testPixelOrderAndNativeReuse() throws {
++        let data = Data([255, 0, 0, 255, 0, 0, 128, 128, 0, 255, 0, 255, 0, 0, 0, 0])
++        let pixels = try XCTUnwrap(PlatformPixels(width: 2, height: 2, premultipliedSRGBA8: data))
++        let image = try XCTUnwrap(pixels.nativeBitmap)
++        let bitmap = MacBitmap(image)
++        XCTAssertTrue(bitmap.nativeBitmap === image)
++        XCTAssertEqual(bitmap.pixels(), pixels)
++    }
++
++    func testGlassColorKeepsAlphaAndGray() throws {
++        let gray = CGColor(gray: 0.5, alpha: 0.25)
++        let color = try XCTUnwrap(PlatformGlassColor(gray))
++        XCTAssertEqual(color.cgColor.alpha, 0.25, accuracy: 0.001)
++        XCTAssertEqual(color.red, color.green, accuracy: 0.001)
++        XCTAssertEqual(color.green, color.blue, accuracy: 0.001)
++    }
++}
+diff --git a/packages/PlatformServices/Sources/PlatformLinux/PortalWorkspace.swift b/packages/PlatformServices/Sources/PlatformLinux/PortalWorkspace.swift
+index 8d750fba..28c04f38 100644
+--- a/packages/PlatformServices/Sources/PlatformLinux/PortalWorkspace.swift
++++ b/packages/PlatformServices/Sources/PlatformLinux/PortalWorkspace.swift
+@@ -1,4 +1,3 @@
+-import CoreGraphics
+ import Foundation
+ import PlatformServices
+ 
+@@ -63,8 +62,8 @@ public final class PortalWorkspace: PlatformWorkspace {
+     public func setIcon(_ image: PlatformApplicationIcon?, forFile path: String) -> Bool { base.setIcon(image, forFile: path) }
+     public func urlForApplication(withBundleIdentifier id: String) -> URL? { base.urlForApplication(withBundleIdentifier: id) }
+     public func urlForApplication(toOpen url: URL) -> URL? { base.urlForApplication(toOpen: url) }
+-    public func iconImage(forFile path: String, pixelSize: CGSize) -> CGImage? { base.iconImage(forFile: path, pixelSize: pixelSize) }
+-    public func iconImage(forFileExtension ext: String, pixelSize: CGSize) -> CGImage? { base.iconImage(forFileExtension: ext, pixelSize: pixelSize) }
++    public func iconBitmap(forFile path: String, pixelSize: CGSize) -> PlatformBitmap? { base.iconBitmap(forFile: path, pixelSize: pixelSize) }
++    public func iconBitmap(forFileExtension ext: String, pixelSize: CGSize) -> PlatformBitmap? { base.iconBitmap(forFileExtension: ext, pixelSize: pixelSize) }
+     public func recycle(_ urls: [URL], completion: (([URL: URL], Error?) -> Void)?) { base.recycle(urls, completion: completion) }
+     public func launchApplication(at url: URL, activates: Bool, addsToRecentItems: Bool) {
+         base.launchApplication(at: url, activates: activates, addsToRecentItems: addsToRecentItems)
+diff --git a/packages/PlatformServices/Sources/PlatformServices/HeadlessPlatform.swift b/packages/PlatformServices/Sources/PlatformServices/HeadlessPlatform.swift
+index a59fd64b..294c2fe7 100644
+--- a/packages/PlatformServices/Sources/PlatformServices/HeadlessPlatform.swift
++++ b/packages/PlatformServices/Sources/PlatformServices/HeadlessPlatform.swift
+@@ -1,5 +1,4 @@
+ import Foundation
+-import CoreGraphics
+ 
+ final class HeadlessPlatform: PlatformServicing {
+     let workspace: PlatformWorkspace = HeadlessWorkspace()
+@@ -44,8 +43,8 @@ private final class HeadlessWorkspace: PlatformWorkspace, PlatformAccessibility
+     func activateFileViewerSelecting(_ urls: [URL]) {}
+     func urlForApplication(withBundleIdentifier bundleIdentifier: String) -> URL? { return nil }
+     func urlForApplication(toOpen url: URL) -> URL? { return nil }
+-    func iconImage(forFile path: String, pixelSize: CGSize) -> CGImage? { return nil }
+-    func iconImage(forFileExtension fileExtension: String, pixelSize: CGSize) -> CGImage? { return nil }
++    func iconBitmap(forFile path: String, pixelSize: CGSize) -> PlatformBitmap? { return nil }
++    func iconBitmap(forFileExtension fileExtension: String, pixelSize: CGSize) -> PlatformBitmap? { return nil }
+     func recycle(_ urls: [URL], completion: (([URL: URL], Error?) -> Void)?) { completion?([:], CocoaError(.featureUnsupported)) }
+     func launchApplication(at url: URL, activates: Bool, addsToRecentItems: Bool) {}
+     func observe(_ event: PlatformWorkspaceEvent, _ handler: @escaping () -> Void) -> PlatformObservation { return PlatformBlockObservation({}) }
+@@ -136,7 +135,7 @@ public final class MemoryPasteboard: PlatformPasteboard {
+         return !urls.isEmpty
+     }
+ 
+-    public func write(fileURLs: [URL], images: [CGImage]) -> Bool { writeFileURLs(fileURLs) }
++    public func write(fileURLs: [URL], images: [PlatformBitmap]) -> Bool { writeFileURLs(fileURLs) }
+ }
+ 
+ private final class HeadlessScreens: PlatformScreens {
+@@ -275,10 +274,10 @@ public final class HeadlessWindows {
+ 
+     fileprivate func hit(at point: CGPoint) -> PlatformWindowHit? {
+         surfaces.removeAll { $0.window == nil && !$0.isForeign }
+-        for surface in surfaces where surface.frame.contains(point) {
++        for surface in surfaces where platformContains(surface.frame, point) {
+             guard let window = surface.window else { return nil }
+             guard state(of: window).isOrderedIn else { continue }
+-            return PlatformWindowHit(window: window, point: CGPoint(x: point.x - surface.frame.minX, y: point.y - surface.frame.minY))
++            return PlatformWindowHit(window: window, point: CGPoint(x: point.x - NSMinX(surface.frame), y: point.y - NSMinY(surface.frame)))
+         }
+         return nil
+     }
+@@ -340,7 +339,7 @@ final class HeadlessApplication: PlatformApplication, PlatformInput {
+     func postEvent(_ event: PlatformInputEvent, atStart: Bool) {}
+     func monitorLocal(mask: UInt64, handler: @escaping (PlatformInputEvent) -> PlatformInputEvent?) -> PlatformObservation? { nil }
+     func monitorGlobal(mask: UInt64, handler: @escaping (PlatformInputEvent) -> Void) -> PlatformObservation? { nil }
+-    var mouseLocation: CGPoint { return .zero }
++    var mouseLocation: CGPoint { return CGPoint() }
+     var pressedMouseButtons: Int { return 0 }
+ }
+ 
+diff --git a/packages/PlatformServices/Sources/PlatformServices/PlatformApplication.swift b/packages/PlatformServices/Sources/PlatformServices/PlatformApplication.swift
+index 1c7aa94c..cca1a258 100644
+--- a/packages/PlatformServices/Sources/PlatformServices/PlatformApplication.swift
++++ b/packages/PlatformServices/Sources/PlatformServices/PlatformApplication.swift
+@@ -1,5 +1,4 @@
+ import Foundation
+-import CoreGraphics
+ 
+ public enum PlatformAttentionRequest: Hashable { case informational, critical }
+ public enum PlatformAppearance: Hashable { case light, dark }
+@@ -8,7 +7,7 @@ public typealias PlatformDeviceRGBA = (red: CGFloat, green: CGFloat, blue: CGFlo
+ 
+ public protocol PlatformApplicationIcon: AnyObject {
+     var size: CGSize { get }
+-    func bitmap(pixelSize: CGSize) -> CGImage?
++    func platformBitmap(pixelSize: CGSize) -> PlatformBitmap?
+ }
+ 
+ public protocol PlatformStatusItem: AnyObject {
+diff --git a/packages/PlatformServices/Sources/PlatformServices/PlatformBitmap.swift b/packages/PlatformServices/Sources/PlatformServices/PlatformBitmap.swift
+new file mode 100644
+index 00000000..86ac4bbd
+--- /dev/null
++++ b/packages/PlatformServices/Sources/PlatformServices/PlatformBitmap.swift
+@@ -0,0 +1,23 @@
++import Foundation
++
++public protocol PlatformBitmap {
++    var width: Int { get }
++    var height: Int { get }
++    func pixels() -> PlatformPixels?
++}
++
++public struct PlatformPixels: PlatformBitmap, Equatable {
++    public let width: Int
++    public let height: Int
++    public let premultipliedSRGBA8: Data
++
++    public init?(width: Int, height: Int, premultipliedSRGBA8: Data) {
++        guard width > 0, height > 0, width <= Int.max / 4 / height,
++              premultipliedSRGBA8.count == width * height * 4 else { return nil }
++        self.width = width
++        self.height = height
++        self.premultipliedSRGBA8 = premultipliedSRGBA8
++    }
++
++    public func pixels() -> PlatformPixels? { self }
++}
+diff --git a/packages/PlatformServices/Sources/PlatformServices/PlatformFilePanels.swift b/packages/PlatformServices/Sources/PlatformServices/PlatformFilePanels.swift
+index f2a3d82e..bcdf1b26 100644
+--- a/packages/PlatformServices/Sources/PlatformServices/PlatformFilePanels.swift
++++ b/packages/PlatformServices/Sources/PlatformServices/PlatformFilePanels.swift
+@@ -1,5 +1,4 @@
+ import Foundation
+-import CoreGraphics
+ 
+ public enum PlatformPanelHost {
+     case sheet(window: AnyObject)
+diff --git a/packages/PlatformServices/Sources/PlatformServices/PlatformGlass.swift b/packages/PlatformServices/Sources/PlatformServices/PlatformGlass.swift
+index eaa34bd5..21367b3c 100644
+--- a/packages/PlatformServices/Sources/PlatformServices/PlatformGlass.swift
++++ b/packages/PlatformServices/Sources/PlatformServices/PlatformGlass.swift
+@@ -1,5 +1,15 @@
+ import Foundation
+-import CoreGraphics
++
++public struct PlatformGlassColor: Equatable {
++    public let red, green, blue, alpha: CGFloat
++
++    public init(red: CGFloat, green: CGFloat, blue: CGFloat, alpha: CGFloat) {
++        self.red = red
++        self.green = green
++        self.blue = blue
++        self.alpha = alpha
++    }
++}
+ 
+ public enum PlatformGlassAppearance {
+     case automatic, forceLight, forceDark
+@@ -11,15 +21,15 @@ public struct PlatformGlassStyle: Equatable {
+     public let hasBorder: Bool
+     public let tintAlpha: CGFloat
+     public let forceAppearance: PlatformGlassAppearance?
+-    public let customTint: CGColor?
++    public let customTint: PlatformGlassColor?
+     public let forceBlur: Bool
+-    public let background: CGColor
++    public let background: PlatformGlassColor
+     public let dark: Bool
+     public let darkBorder: Bool
+ 
+     public init(cornerRadius: CGFloat, hasShadow: Bool, hasBorder: Bool, tintAlpha: CGFloat,
+-                forceAppearance: PlatformGlassAppearance?, customTint: CGColor?, forceBlur: Bool,
+-                background: CGColor, dark: Bool, darkBorder: Bool) {
++                forceAppearance: PlatformGlassAppearance?, customTint: PlatformGlassColor?, forceBlur: Bool,
++                background: PlatformGlassColor, dark: Bool, darkBorder: Bool) {
+         self.cornerRadius = cornerRadius
+         self.hasShadow = hasShadow
+         self.hasBorder = hasBorder
+diff --git a/packages/PlatformServices/Sources/PlatformServices/PlatformNotifications.swift b/packages/PlatformServices/Sources/PlatformServices/PlatformNotifications.swift
+index 29753cf7..c9aed8ab 100644
+--- a/packages/PlatformServices/Sources/PlatformServices/PlatformNotifications.swift
++++ b/packages/PlatformServices/Sources/PlatformServices/PlatformNotifications.swift
+@@ -1,5 +1,4 @@
+ import Foundation
+-import CoreGraphics
+ 
+ public enum PlatformNotificationAuthorization: Hashable {
+     case notDetermined
+@@ -18,14 +17,14 @@ public struct PlatformNotificationRequest {
+     public var threadIdentifier: String?
+     public var categoryIdentifier: String?
+     public var userInfo: [String: Any]
+-    public var image: CGImage?
++    public var image: PlatformBitmap?
+     public var hasActionButton: Bool
+     public var dismissButtonTitle: String?
+ 
+     public static let defaultSoundName = "default"
+ 
+     public init(identifier: String, title: String, subtitle: String? = nil, body: String, soundName: String? = nil, threadIdentifier: String? = nil,
+-                categoryIdentifier: String? = nil, userInfo: [String: Any] = [:], image: CGImage? = nil,
++                categoryIdentifier: String? = nil, userInfo: [String: Any] = [:], image: PlatformBitmap? = nil,
+                 hasActionButton: Bool = true, dismissButtonTitle: String? = nil) {
+         self.identifier = identifier
+         self.title = title
+diff --git a/packages/PlatformServices/Sources/PlatformServices/PlatformPasteboard.swift b/packages/PlatformServices/Sources/PlatformServices/PlatformPasteboard.swift
+index 57202332..0647a521 100644
+--- a/packages/PlatformServices/Sources/PlatformServices/PlatformPasteboard.swift
++++ b/packages/PlatformServices/Sources/PlatformServices/PlatformPasteboard.swift
+@@ -1,5 +1,4 @@
+ import Foundation
+-import CoreGraphics
+ 
+ public struct PlatformPasteboardType: RawRepresentable, Hashable {
+     public let rawValue: String
+@@ -49,7 +48,7 @@ public protocol PlatformPasteboard: AnyObject, PlatformPasteboardReading {
+     @discardableResult func setData(_ data: Data?, forType type: PlatformPasteboardType) -> Bool
+     var hasString: Bool { get }
+     @discardableResult func writeFileURLs(_ urls: [URL]) -> Bool
+-    @discardableResult func write(fileURLs: [URL], images: [CGImage]) -> Bool
++    @discardableResult func write(fileURLs: [URL], images: [PlatformBitmap]) -> Bool
+ }
+ 
+ public extension PlatformPasteboard {
+diff --git a/packages/PlatformServices/Sources/PlatformServices/PlatformScreens.swift b/packages/PlatformServices/Sources/PlatformServices/PlatformScreens.swift
+index 7dfe5161..6f6ac35f 100644
+--- a/packages/PlatformServices/Sources/PlatformServices/PlatformScreens.swift
++++ b/packages/PlatformServices/Sources/PlatformServices/PlatformScreens.swift
+@@ -1,5 +1,4 @@
+ import Foundation
+-import CoreGraphics
+ 
+ public struct PlatformEdgeInsets: Equatable {
+     public var top: CGFloat
+@@ -25,10 +24,10 @@ public struct PlatformScreen: Equatable {
+     public let safeAreaInsets: PlatformEdgeInsets
+     public let maximumFramesPerSecond: Int
+     public let maximumPotentialExtendedDynamicRangeColorComponentValue: CGFloat
+-    public let colorSpace: CGColorSpace?
++    public let colorProfile: Data?
+ 
+     public init(displayID: UInt32?, frame: CGRect, visibleFrame: CGRect, backingScaleFactor: CGFloat, safeAreaInsets: PlatformEdgeInsets = .zero,
+-                maximumFramesPerSecond: Int = 60, maximumPotentialExtendedDynamicRangeColorComponentValue: CGFloat = 1, colorSpace: CGColorSpace? = nil) {
++                maximumFramesPerSecond: Int = 60, maximumPotentialExtendedDynamicRangeColorComponentValue: CGFloat = 1, colorProfile: Data? = nil) {
+         self.displayID = displayID
+         self.frame = frame
+         self.visibleFrame = visibleFrame
+@@ -36,7 +35,15 @@ public struct PlatformScreen: Equatable {
+         self.safeAreaInsets = safeAreaInsets
+         self.maximumFramesPerSecond = maximumFramesPerSecond
+         self.maximumPotentialExtendedDynamicRangeColorComponentValue = maximumPotentialExtendedDynamicRangeColorComponentValue
+-        self.colorSpace = colorSpace
++        self.colorProfile = colorProfile
++    }
++
++    public static func == (lhs: Self, rhs: Self) -> Bool {
++        lhs.displayID == rhs.displayID && NSEqualRects(lhs.frame, rhs.frame) && NSEqualRects(lhs.visibleFrame, rhs.visibleFrame)
++            && lhs.backingScaleFactor == rhs.backingScaleFactor && lhs.safeAreaInsets == rhs.safeAreaInsets
++            && lhs.maximumFramesPerSecond == rhs.maximumFramesPerSecond
++            && lhs.maximumPotentialExtendedDynamicRangeColorComponentValue == rhs.maximumPotentialExtendedDynamicRangeColorComponentValue
++            && lhs.colorProfile == rhs.colorProfile
+     }
+ 
+     public var hasNotch: Bool {
+@@ -56,18 +63,18 @@ public extension PlatformScreens {
+     }
+ 
+     func screen(containing point: CGPoint) -> PlatformScreen? {
+-        return all.first(where: { $0.frame.contains(point) })
++        return all.first(where: { platformContains($0.frame, point) })
+     }
+ 
+     func screen(for frame: CGRect) -> PlatformScreen? {
+-        guard !frame.isEmpty else {
++        guard !NSIsEmptyRect(frame) else {
+             return screen(containing: frame.origin)
+         }
+         var best: PlatformScreen?
+         var bestArea: CGFloat = 0
+         for screen in all {
+-            let overlap = screen.frame.intersection(frame)
+-            let area = overlap.isNull ? 0 : overlap.width * overlap.height
++            let overlap = NSIntersectionRect(screen.frame, frame)
++            let area = overlap.size.width * overlap.size.height
+             if area > bestArea {
+                 best = screen
+                 bestArea = area
+@@ -83,3 +90,7 @@ public extension PlatformScreens {
+         return all.first(where: { $0.displayID == displayID })
+     }
+ }
++
++func platformContains(_ frame: CGRect, _ point: CGPoint) -> Bool {
++    point.x >= NSMinX(frame) && point.x < NSMaxX(frame) && point.y >= NSMinY(frame) && point.y < NSMaxY(frame)
++}
+diff --git a/packages/PlatformServices/Sources/PlatformServices/PlatformWindow.swift b/packages/PlatformServices/Sources/PlatformServices/PlatformWindow.swift
+index a58b9490..e6311ac5 100644
+--- a/packages/PlatformServices/Sources/PlatformServices/PlatformWindow.swift
++++ b/packages/PlatformServices/Sources/PlatformServices/PlatformWindow.swift
+@@ -1,5 +1,4 @@
+ import Foundation
+-import CoreGraphics
+ 
+ public enum PlatformWindowEvent: CaseIterable { case focus, occlusion, minimization, close }
+ 
+diff --git a/packages/PlatformServices/Sources/PlatformServices/PlatformWorkspace.swift b/packages/PlatformServices/Sources/PlatformServices/PlatformWorkspace.swift
+index 12919c17..755ed59d 100644
+--- a/packages/PlatformServices/Sources/PlatformServices/PlatformWorkspace.swift
++++ b/packages/PlatformServices/Sources/PlatformServices/PlatformWorkspace.swift
+@@ -1,5 +1,4 @@
+ import Foundation
+-import CoreGraphics
+ 
+ public enum PlatformWorkspaceEvent: CaseIterable {
+     case willSleep
+@@ -29,8 +28,8 @@ public protocol PlatformWorkspace: AnyObject {
+     func activateFileViewerSelecting(_ urls: [URL])
+     func urlForApplication(withBundleIdentifier bundleIdentifier: String) -> URL?
+     func urlForApplication(toOpen url: URL) -> URL?
+-    func iconImage(forFile path: String, pixelSize: CGSize) -> CGImage?
+-    func iconImage(forFileExtension fileExtension: String, pixelSize: CGSize) -> CGImage?
++    func iconBitmap(forFile path: String, pixelSize: CGSize) -> PlatformBitmap?
++    func iconBitmap(forFileExtension fileExtension: String, pixelSize: CGSize) -> PlatformBitmap?
+     func recycle(_ urls: [URL], completion: (([URL: URL], Error?) -> Void)?)
+     func launchApplication(at url: URL, activates: Bool, addsToRecentItems: Bool)
+     func observe(_ event: PlatformWorkspaceEvent, _ handler: @escaping () -> Void) -> PlatformObservation
+diff --git a/packages/PlatformServices/Sources/PlatformWindows/WindowsDisplayLayout.swift b/packages/PlatformServices/Sources/PlatformWindows/WindowsDisplayLayout.swift
+index 90166240..95f0da9b 100644
+--- a/packages/PlatformServices/Sources/PlatformWindows/WindowsDisplayLayout.swift
++++ b/packages/PlatformServices/Sources/PlatformWindows/WindowsDisplayLayout.swift
+@@ -30,9 +30,9 @@ public struct WindowsDisplayLayout: Equatable {
+         index(for: window).map { index in
+             let monitor = monitors[index]
+             let screen = screens[index].frame
+-            let x = screen.minX + CGFloat(window.left - monitor.bounds.left) / monitor.scale
+-            let y = screen.maxY - CGFloat(window.bottom - monitor.bounds.top) / monitor.scale
+-            return CGRect(x: x, y: y, width: CGFloat(window.width) / monitor.scale, height: CGFloat(window.height) / monitor.scale)
++            let x = NSMinX(screen) + CGFloat(window.left - monitor.bounds.left) / monitor.scale
++            let y = NSMaxY(screen) - CGFloat(window.bottom - monitor.bounds.top) / monitor.scale
++            return NSMakeRect(x, y, CGFloat(window.width) / monitor.scale, CGFloat(window.height) / monitor.scale)
+         }
+     }
+ 
+@@ -70,15 +70,15 @@ public struct WindowsDisplayLayout: Equatable {
+ 
+     private static func frame(_ rect: WindowsRect, on monitor: WindowsMonitor, origin: CGPoint, primaryHeight: CGFloat) -> CGRect {
+         let y = origin.y + CGFloat(rect.bottom - monitor.bounds.top) / monitor.scale
+-        return CGRect(x: origin.x + CGFloat(rect.left - monitor.bounds.left) / monitor.scale, y: primaryHeight - y,
+-                      width: CGFloat(rect.width) / monitor.scale, height: CGFloat(rect.height) / monitor.scale)
++        return NSMakeRect(origin.x + CGFloat(rect.left - monitor.bounds.left) / monitor.scale, primaryHeight - y,
++                      CGFloat(rect.width) / monitor.scale, CGFloat(rect.height) / monitor.scale)
+     }
+ 
+     /// Top-left corners in logical pixels with y down. Each monitor keeps touching the neighbor it was reached from.
+     private static func origins(_ monitors: [WindowsMonitor]) -> [CGPoint] {
+         guard let primary = monitors.first else { return [] }
+         var origins: [CGPoint?] = Array(repeating: nil, count: monitors.count)
+-        origins[0] = .zero
++        origins[0] = CGPoint()
+         var reached = [0]
+         var deferredCorners: [(index: Int, origin: CGPoint)] = []
+         var next = 0
+diff --git a/packages/PlatformServices/Sources/PlatformWindows/WindowsWorkspace.swift b/packages/PlatformServices/Sources/PlatformWindows/WindowsWorkspace.swift
+index 99cfb21c..fd571296 100644
+--- a/packages/PlatformServices/Sources/PlatformWindows/WindowsWorkspace.swift
++++ b/packages/PlatformServices/Sources/PlatformWindows/WindowsWorkspace.swift
+@@ -1,6 +1,3 @@
+-#if canImport(CoreGraphics)
+-import CoreGraphics
+-#endif
+ import Dispatch
+ import Foundation
+ import PlatformServices
+@@ -131,8 +128,8 @@ public final class WindowsWorkspace: PlatformWorkspace {
+     public func setIcon(_ image: PlatformApplicationIcon?, forFile path: String) -> Bool { base.setIcon(image, forFile: path) }
+     public func urlForApplication(withBundleIdentifier id: String) -> URL? { base.urlForApplication(withBundleIdentifier: id) }
+     public func urlForApplication(toOpen url: URL) -> URL? { base.urlForApplication(toOpen: url) }
+-    public func iconImage(forFile path: String, pixelSize: CGSize) -> CGImage? { base.iconImage(forFile: path, pixelSize: pixelSize) }
+-    public func iconImage(forFileExtension ext: String, pixelSize: CGSize) -> CGImage? { base.iconImage(forFileExtension: ext, pixelSize: pixelSize) }
++    public func iconBitmap(forFile path: String, pixelSize: CGSize) -> PlatformBitmap? { base.iconBitmap(forFile: path, pixelSize: pixelSize) }
++    public func iconBitmap(forFileExtension ext: String, pixelSize: CGSize) -> PlatformBitmap? { base.iconBitmap(forFileExtension: ext, pixelSize: pixelSize) }
+     public func launchApplication(at url: URL, activates: Bool, addsToRecentItems: Bool) {
+         base.launchApplication(at: url, activates: activates, addsToRecentItems: addsToRecentItems)
+     }
+diff --git a/packages/PlatformServices/Tests/PlatformServicesTests/LifetimeScope.swift b/packages/PlatformServices/Tests/PlatformServicesTests/LifetimeScope.swift
+new file mode 100644
+index 00000000..bc51105e
+--- /dev/null
++++ b/packages/PlatformServices/Tests/PlatformServicesTests/LifetimeScope.swift
+@@ -0,0 +1,5 @@
++#if !canImport(ObjectiveC)
++func autoreleasepool(_ body: () -> Void) {
++    body()
++}
++#endif
+diff --git a/packages/PlatformServices/Tests/PlatformServicesTests/PlatformBitmapTests.swift b/packages/PlatformServices/Tests/PlatformServicesTests/PlatformBitmapTests.swift
+new file mode 100644
+index 00000000..f33b98d2
+--- /dev/null
++++ b/packages/PlatformServices/Tests/PlatformServicesTests/PlatformBitmapTests.swift
+@@ -0,0 +1,15 @@
++import Foundation
++import PlatformServices
++import XCTest
++
++final class PlatformBitmapTests: XCTestCase {
++    func testPixelStorageRequiresExactDimensions() throws {
++        let data = Data([128, 0, 0, 128])
++        let pixel = try XCTUnwrap(PlatformPixels(width: 1, height: 1, premultipliedSRGBA8: data))
++        XCTAssertEqual(pixel.pixels()?.premultipliedSRGBA8, data)
++        XCTAssertNil(PlatformPixels(width: 0, height: 1, premultipliedSRGBA8: Data()))
++        XCTAssertNil(PlatformPixels(width: 1, height: -1, premultipliedSRGBA8: data))
++        XCTAssertNil(PlatformPixels(width: Int.max, height: 2, premultipliedSRGBA8: data))
++        XCTAssertNil(PlatformPixels(width: 2, height: 1, premultipliedSRGBA8: data))
++    }
++}
+diff --git a/packages/PlatformServices/Tests/PlatformWindowsTests/WindowsWorkspaceTests.swift b/packages/PlatformServices/Tests/PlatformWindowsTests/WindowsWorkspaceTests.swift
+index ea9f0452..fce64b18 100644
+--- a/packages/PlatformServices/Tests/PlatformWindowsTests/WindowsWorkspaceTests.swift
++++ b/packages/PlatformServices/Tests/PlatformWindowsTests/WindowsWorkspaceTests.swift
+@@ -1,6 +1,3 @@
+-#if canImport(CoreGraphics)
+-import CoreGraphics
+-#endif
+ import Foundation
+ import PlatformServices
+ import PlatformWindows
+@@ -198,8 +195,8 @@ private final class FakeBaseWorkspace: PlatformWorkspace {
+     func activateFileViewerSelecting(_ urls: [URL]) {}
+     func urlForApplication(withBundleIdentifier bundleIdentifier: String) -> URL? { nil }
+     func urlForApplication(toOpen url: URL) -> URL? { nil }
+-    func iconImage(forFile path: String, pixelSize: CGSize) -> CGImage? { nil }
+-    func iconImage(forFileExtension fileExtension: String, pixelSize: CGSize) -> CGImage? { nil }
++    func iconBitmap(forFile path: String, pixelSize: CGSize) -> PlatformBitmap? { nil }
++    func iconBitmap(forFileExtension fileExtension: String, pixelSize: CGSize) -> PlatformBitmap? { nil }
+     func recycle(_ urls: [URL], completion: (([URL: URL], Error?) -> Void)?) { completion?([:], nil) }
+     func launchApplication(at url: URL, activates: Bool, addsToRecentItems: Bool) {}
+     func observe(_ event: PlatformWorkspaceEvent, _ handler: @escaping () -> Void) -> PlatformObservation {

@@ -1,0 +1,113 @@
+diff --git a/Telegram-Mac/packages-integration/hooks/ChatUIHooksInstall.swift b/Telegram-Mac/packages-integration/hooks/ChatUIHooksInstall.swift
+index f8fe0e57..2907a7fb 100644
+--- a/Telegram-Mac/packages-integration/hooks/ChatUIHooksInstall.swift
++++ b/Telegram-Mac/packages-integration/hooks/ChatUIHooksInstall.swift
+@@ -48,6 +48,7 @@ private func mapGroupCallJoinResult(_ result: RequestOrJoinGroupCallResult) -> C
+ 
+ func installChatUIHooks() {
+     ChatHeaderPanelsHooks.bindTransfers = { ($0 as? AccountContext)?.loomAppData.bindTransfers(resource: $1, fetch: $2) ?? ("", {}) }
++    ChatInputUIHooks.renderBitmap = { $0.nativeBitmap }
+     ChatInputUIHooks.bindAudio = { ($0 as? AccountContext)?.loomAppData.bindTransfers(resource: $1, play: $2) ?? ("", {}) }
+     ChatNavigationHooks.install(makeChatNavigationHooks())
+     ChatHeaderState.MonoforumData.snapshot = { items, peer, monochrome, media in
+diff --git a/Telegram-Mac/packages-integration/hooks/NotificationListenerHooksInstall.swift b/Telegram-Mac/packages-integration/hooks/NotificationListenerHooksInstall.swift
+index fdec0d8e..699eedfb 100644
+--- a/Telegram-Mac/packages-integration/hooks/NotificationListenerHooksInstall.swift
++++ b/Telegram-Mac/packages-integration/hooks/NotificationListenerHooksInstall.swift
+@@ -1,6 +1,8 @@
+ import FeatureScreensUI
++import PlatformMac
+ 
+ func installNotificationListenerHooks() {
++    NotificationListener.makeBitmap = { MacBitmap($0) }
+     NotificationListenerHooks.install(.init(
+         isKeyWindow: { appDelegate?.activeContext(for: $0)?.window.isKeyWindow },
+         deliver: { notification in
+diff --git a/packages/ChatInputPanel/Sources/ChatInputPanel/ChatInputStagedFilesView.swift b/packages/ChatInputPanel/Sources/ChatInputPanel/ChatInputStagedFilesView.swift
+index 41cf00e4..2b4d6d0b 100644
+--- a/packages/ChatInputPanel/Sources/ChatInputPanel/ChatInputStagedFilesView.swift
++++ b/packages/ChatInputPanel/Sources/ChatInputPanel/ChatInputStagedFilesView.swift
+@@ -3,7 +3,7 @@ import ImageDecodeXPC
+ import DocumentXPC
+ import ImageIO
+ import QuickLookThumbnailing
+-import PlatformMac
++import PlatformServices
+ import TelegramTheme
+ import ChatModeTypes
+ import TelegramCore
+@@ -39,11 +39,11 @@ enum ChatInputStagedFilesView {
+             let workspace = Platform.current.workspace
+             let iconSize = CGSize(width: 32, height: 32)
+             if file.isLocal {
+-                completion(workspace.iconImage(forFile: file.url.path, pixelSize: iconSize))
++                completion(workspace.iconBitmap(forFile: file.url.path, pixelSize: iconSize).flatMap(ChatInputUIHooks.renderBitmap))
+             } else if #available(macOS 11.0, *) {
+-                completion(workspace.iconImage(forFileExtension: (file.name as NSString).pathExtension, pixelSize: iconSize))
++                completion(workspace.iconBitmap(forFileExtension: (file.name as NSString).pathExtension, pixelSize: iconSize).flatMap(ChatInputUIHooks.renderBitmap))
+             } else {
+-                completion(workspace.iconImage(forFile: "", pixelSize: iconSize))
++                completion(workspace.iconBitmap(forFile: "", pixelSize: iconSize).flatMap(ChatInputUIHooks.renderBitmap))
+             }
+         }
+         if #available(macOS 10.15, *), file.isLocal {
+@@ -68,3 +68,7 @@ enum ChatInputStagedFilesView {
+         }
+     }
+ }
++
++public extension ChatInputUIHooks {
++    static var renderBitmap: (PlatformBitmap) -> CGImage? = { _ in nil }
++}
+diff --git a/packages/FeatureScreensUI/Sources/FeatureScreensUI/NotificationsCore/NotificationListener.swift b/packages/FeatureScreensUI/Sources/FeatureScreensUI/NotificationsCore/NotificationListener.swift
+index bfa056cd..d86f402d 100644
+--- a/packages/FeatureScreensUI/Sources/FeatureScreensUI/NotificationsCore/NotificationListener.swift
++++ b/packages/FeatureScreensUI/Sources/FeatureScreensUI/NotificationsCore/NotificationListener.swift
+@@ -2,7 +2,7 @@ import CoreGraphics
+ import Emoji
+ import Foundation
+ import FoundationUtils
+-import PlatformMac
++import PlatformServices
+ import HiddenChats
+ import InAppSettings
+ import ChatModeTypes
+@@ -113,6 +113,7 @@ final class StoryNotificationHistory {
+ }
+ 
+ public final class NotificationListener {
++    public static var makeBitmap: (CGImage) -> PlatformBitmap? = { _ in nil }
+     private let accountManager: AccountManager<TelegramAccountManagerTypes>, screenLocked: Signal<Bool, NoError>
+     private let hooks: NotificationListenerHooks
+     private let subscriptions = NotificationSubscriptions<Account>()
+@@ -376,7 +377,7 @@ public final class NotificationListener {
+                             notification.title = title
+                             notification.body = text as String
+                             notification.subtitle = subText
+-                            notification.image = presentation.photo(images[message.id], screenLocked: screenIsLocked).map(MacBitmap.init)
++                            notification.image = presentation.photo(images[message.id], screenLocked: screenIsLocked).flatMap(NotificationListener.makeBitmap)
+                             notification.categoryIdentifier = hasReplyButton ? "reply" : nil
+                             notification.hasActionButton = !message.wasScheduled
+                             notification.dismissButtonTitle = L.notification.markAsRead
+@@ -497,7 +498,7 @@ public final class NotificationListener {
+                 if self.activeAccounts.accounts.count > 1 && !screenIsLocked { title += " → \(accountPeer.addressName ?? accountPeer.displayTitle)" }
+                 var notification = PlatformNotificationRequest(identifier: NotificationKey.deliveredStory(story.peer.id, accountId: account.id), title: title,
+                                                                body: hidden ? L.notification.storyHidden : L.notification.storyPosted,
+-                                                               image: hidden ? nil : images[story.peer.id].map(MacBitmap.init), hasActionButton: false)
++                                                               image: hidden ? nil : images[story.peer.id].flatMap(NotificationListener.makeBitmap), hasActionButton: false)
+                 if #available(macOS 10.14, *), !screenIsLocked {
+                     switch inAppSettings.tone {
+                     case .none: notification.soundName = nil
+diff --git a/packages/PlatformMac/Sources/PlatformMac/MacBitmap.swift b/packages/PlatformMac/Sources/PlatformMac/MacBitmap.swift
+index 77c48838..3d0ea9fb 100644
+--- a/packages/PlatformMac/Sources/PlatformMac/MacBitmap.swift
++++ b/packages/PlatformMac/Sources/PlatformMac/MacBitmap.swift
+@@ -20,7 +20,7 @@ public struct MacBitmap: PlatformBitmap {
+     }
+ }
+ 
+-extension PlatformBitmap {
++public extension PlatformBitmap {
+     var nativeBitmap: CGImage? {
+         if let native = self as? MacBitmap { return native.image }
+         guard let pixels = pixels(), let space = CGColorSpace(name: CGColorSpace.sRGB),

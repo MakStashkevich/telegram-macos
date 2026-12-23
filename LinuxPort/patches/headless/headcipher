@@ -1,0 +1,5 @@
+set -eu
+cd /work/ios/submodules
+cp /log/CipherPort.swift CryptoUtils/Linux/
+grep -q 'openssl/aes.h' CryptoUtils/CSSL/shim.h || echo '#include <openssl/aes.h>' >>CryptoUtils/CSSL/shim.h
+bash /log/headnext

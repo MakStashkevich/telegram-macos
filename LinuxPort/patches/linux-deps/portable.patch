@@ -1,0 +1,2434 @@
+--- a/submodules/WebProxyTransport/Package.swift
++++ b/submodules/WebProxyTransport/Package.swift
+@@ -1,30 +1,3 @@
+-// swift-tools-version:5.5
+-
++// swift-tools-version:5.9
+ import PackageDescription
+-
+-let package = Package(
+-    name: "WebProxyTransport",
+-    platforms: [.macOS(.v10_13)],
+-    products: [
+-        .library(name: "WebProxyTransport", targets: ["WebProxyTransport"])
+-    ],
+-    dependencies: [
+-        .package(name: "MtProtoKit", path: "../MtProtoKit"),
+-        .package(name: "SSignalKit", path: "../SSignalKit")
+-    ],
+-    targets: [
+-        .target(
+-            name: "WebProxyTransport",
+-            dependencies: [
+-                .product(name: "MtProtoKit", package: "MtProtoKit"),
+-                .product(name: "SwiftSignalKit", package: "SSignalKit")
+-            ],
+-            path: "Sources"
+-        ),
+-        .testTarget(
+-            name: "WebProxyTransportTests",
+-            dependencies: ["WebProxyTransport"],
+-            path: "Tests"
+-        )
+-    ]
+-)
++let package = Package(name:"WebProxyTransport",products:[.library(name:"WebProxyTransport",targets:["WebProxyTransport"])],dependencies:[.package(path:"../MtProtoKit"),.package(path:"../SSignalKit")],targets:[.systemLibrary(name:"CWebProxyTransportSSL",path:"CSSL"),.target(name:"WebProxyTransport", dependencies:["CWebProxyTransportSSL","MtProtoKit",.product(name:"SwiftSignalKit",package:"SSignalKit")],path:"Linux"),.testTarget(name:"WebProxyTransportLinuxTests",dependencies:["WebProxyTransport"],path:"LinuxTests")])
+--- /dev/null
++++ b/submodules/WebProxyTransport/Linux/LinuxCarrier.swift
+@@ -0,0 +1,39 @@
++import Foundation
++import MtProtoKit
++
++enum WebProxyCarrierFailure: String {
++    case construction = "webview-construction"
++    case initializationTimeout = "initialization-timeout"
++    case navigationRejected = "navigation-rejected"
++    case responseRejected = "response-rejected"
++    case navigationFailed = "navigation-failed"
++    case webContentProcessTerminated = "web-content-process-terminated"
++    case bridgeMessageRejected = "bridge-message-rejected"
++    case bridgeEvaluationFailed = "bridge-evaluation-failed"
++    case bridgeUnavailable = "bridge-unavailable"
++    case hardeningUnavailable = "hardening-unavailable"
++    case invalidControlMessage = "invalid-control-message"
++    case invalidInitialization = "invalid-initialization"
++    case remoteClose = "remote-close"
++    case frameDecode = "frame-decode"
++    case protocolViolation = "protocol-violation"
++    case streamIdExhausted = "stream-id-exhausted"
++}
++
++
++enum WebProxyDiagnostics {
++    static func info(_ event:StaticString) { MTLog(String(describing:event)) }
++    static func failure(_ reason:WebProxyCarrierFailure) { MTLog(reason.rawValue) }
++    static func pageStatus(_ status:WebProxyPageStatus) { MTLog(String(describing:status)) }
++}
++enum WebProxyPageMessage {
++    case binary(Data)
++    case control(String)
++}
++protocol LinuxPageCarrier: AnyObject {
++    var nonce:String { get }
++    func start()
++    func invalidate()
++    func send(data: Data)
++}
++typealias CarrierFactory = (WebProxyConfiguration, UInt64, @escaping (UInt64, WebProxyPageMessage) -> Void, @escaping (UInt64, WebProxyCarrierFailure) -> Void) -> LinuxPageCarrier?
+--- /dev/null
++++ b/submodules/WebProxyTransport/Linux/WebProxyConfiguration.swift
+@@ -0,0 +1,238 @@
++import CWebProxyTransportSSL
++import Foundation
++
++public struct WebProxyConfiguration: Equatable, Hashable {
++    public static let port: UInt16 = 443
++    public static let maximumPathLength = 128
++
++    public let host: String
++    public let path: String
++    public let secret: Data
++
++    public init?(host: String, path: String = "", secret: Data) {
++        guard let host = Self.canonicalHost(host), let path = Self.canonicalPath(path), Self.isValidSecret(secret) else {
++            return nil
++        }
++        self.host = host
++        self.path = path
++        self.secret = secret
++    }
++
++    /// The marker BASE_PATH.md §3 puts in front of a base-path link's secret.
++    ///
++    /// Deliberately not `0xDD`: a client without base-path support reads a 17-byte secret
++    /// beginning with `0xDD` as an ordinary padded secret and accepts the link, having
++    /// normalized `host/path` down to an empty host. With `0x70` it instead sees a secret
++    /// it cannot classify and reports an unsupported proxy type.
++    public static let secretMarker: UInt8 = 0x70
++
++    public static func isValidSecret(_ secret: Data) -> Bool {
++        return secret.count == 16 || (secret.count == 17 && secret.first == 0xdd)
++    }
++
++    /// Decodes a secret as written in a link or typed into the editor, reporting whether
++    /// it carried the `0x70` marker.
++    ///
++    /// BASE_PATH.md §3's inverse rule - strip a leading `0x70` from a value of at least 17
++    /// bytes - is unambiguous because a canonical secret is 16 bytes, 17 beginning with
++    /// `0xDD`, or 21+ beginning with `0xEE`.
++    public static func parseMarkedSecret(_ value: String) -> (secret: Data, isMarked: Bool)? {
++        let value = value.trimmingCharacters(in: .whitespacesAndNewlines)
++        // Hex first: a plain 32-character secret is also well-formed base64url, and hex is
++        // the canonical root form. A hex value that is not a secret still falls through, so
++        // a marked secret whose encoding happens to be all hex digits is not lost.
++        if let hex = self.hexBytes(value), let result = self.unmarkedSecret(hex) {
++            return result
++        }
++        guard let bytes = self.base64UrlBytes(value) else {
++            return nil
++        }
++        return self.unmarkedSecret(bytes)
++    }
++
++    public static func parseSecret(_ value: String) -> Data? {
++        return self.parseMarkedSecret(value)?.secret
++    }
++
++    /// The link form of `secret`: plain hex at the root, `0x70`-marked base64url under a
++    /// base path. A path-bearing link must use the marked form (BASE_PATH.md §3).
++    public static func linkSecretString(_ secret: Data, path: String) -> String {
++        if path.isEmpty {
++            return secret.map { String(format: "%02x", $0) }.joined()
++        }
++        return (Data([self.secretMarker]) + secret).webProxyBase64Url
++    }
++
++    private static func unmarkedSecret(_ bytes: Data) -> (secret: Data, isMarked: Bool)? {
++        let isMarked = bytes.count >= 17 && bytes.first == self.secretMarker
++        let secret = isMarked ? Data(bytes.dropFirst()) : bytes
++        guard self.isValidSecret(secret) else {
++            return nil
++        }
++        return (secret, isMarked)
++    }
++
++    private static func hexBytes(_ value: String) -> Data? {
++        guard !value.isEmpty, value.count % 2 == 0, value.allSatisfy({ $0.isHexDigit }) else {
++            return nil
++        }
++        var result = Data()
++        result.reserveCapacity(value.count / 2)
++        var index = value.startIndex
++        while index < value.endIndex {
++            let next = value.index(index, offsetBy: 2)
++            guard let byte = UInt8(value[index ..< next], radix: 16) else {
++                return nil
++            }
++            result.append(byte)
++            index = next
++        }
++        return result
++    }
++
++    private static func base64UrlBytes(_ value: String) -> Data? {
++        guard !value.isEmpty else {
++            return nil
++        }
++        var base64 = value.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
++        let remainder = base64.count % 4
++        if remainder != 0 {
++            base64.append(String(repeating: "=", count: 4 - remainder))
++        }
++        return Data(base64Encoded: base64)
++    }
++
++    public static func canonicalHost(_ value: String) -> String? {
++        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
++        guard !trimmed.isEmpty,
++              !trimmed.contains("/"),
++              !trimmed.contains("@"),
++              !trimmed.contains(":"),
++              let components = URLComponents(string: "https://\(trimmed)"),
++              components.user == nil,
++              components.password == nil,
++              components.port == nil,
++              let host = components.url?.host?.lowercased(),
++              !host.isEmpty,
++              host.utf8.count <= 253 else {
++            return nil
++        }
++        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
++        guard labels.count >= 2,
++              labels.allSatisfy({ label in
++            !label.isEmpty && label.utf8.count <= 63 && label.first != "-" && label.last != "-" && label.allSatisfy { character in
++                character.isASCII && (character.isLetter || character.isNumber || character == "-")
++            }
++        }), !lastLabelIsNumeric(labels) else {
++            return nil
++        }
++        return host
++    }
++
++    public static func canonicalPath(_ value: String) -> String? {
++        var path = value.trimmingCharacters(in: .whitespacesAndNewlines)
++        if path.isEmpty {
++            return ""
++        }
++        guard !path.hasPrefix("/") else {
++            return nil
++        }
++        if path.hasSuffix("/") {
++            path.removeLast()
++        }
++        guard !path.isEmpty, path.count <= maximumPathLength else {
++            return nil
++        }
++        let segments = path.split(separator: "/", omittingEmptySubsequences: false)
++        guard segments.allSatisfy({ segment in
++            guard let first = segment.first, first.isASCII, first.isLetter || first.isNumber else {
++                return false
++            }
++            return segment.allSatisfy { character in
++                character.isASCII && (character.isLetter || character.isNumber || character == "-" || character == "_")
++            }
++        }) else {
++            return nil
++        }
++        return path
++    }
++
++    public static func canonicalAddress(_ value: String) -> (host: String, path: String)? {
++        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
++        guard let separator = trimmed.firstIndex(of: "/") else {
++            guard let host = canonicalHost(trimmed) else {
++                return nil
++            }
++            return (host, "")
++        }
++        guard let host = canonicalHost(String(trimmed[trimmed.startIndex ..< separator])),
++              let path = canonicalPath(String(trimmed[trimmed.index(after: separator)...])) else {
++            return nil
++        }
++        return (host, path)
++    }
++
++    private static func lastLabelIsNumeric(_ labels: [Substring]) -> Bool {
++        guard let label = labels.last, !label.isEmpty else {
++            return false
++        }
++        let hexadecimal = label.count >= 2 && label.first == "0" && (label[label.index(after: label.startIndex)] == "x" || label[label.index(after: label.startIndex)] == "X")
++        let digits = hexadecimal ? label.dropFirst(2) : label[...]
++        return digits.allSatisfy { character in
++            character.isASCII && (character.isNumber || (hexadecimal && character.isHexDigit))
++        }
++    }
++
++    public var address: String {
++        return self.path.isEmpty ? self.host : "\(self.host)/\(self.path)"
++    }
++
++    public var base: String {
++        return self.path.isEmpty ? "/" : "/\(self.path)/"
++    }
++
++    public var secretHex: String {
++        return self.secret.map { String(format: "%02x", $0) }.joined()
++    }
++
++    public func bridgeCapability() -> String {
++        let context: Data
++        if self.path.isEmpty {
++            context = Data("tdesktop-web-proxy-bridge-v1\n\(self.host)".utf8)
++        } else {
++            context = Data("tdesktop-web-proxy-bridge-v2\n\(self.host)\n\(self.path)".utf8)
++        }
++        var digest = [UInt8](repeating: 0, count: 32)
++        var length: UInt32 = 0
++        let ok = self.secret.withUnsafeBytes { key in
++            context.withUnsafeBytes { message in
++                HMAC(EVP_sha256(), key.baseAddress, Int32(key.count),
++                     message.bindMemory(to: UInt8.self).baseAddress, message.count, &digest, &length) != nil
++            }
++        }
++        precondition(ok && length == 32)
++        return Data(digest).webProxyBase64Url
++    }
++
++    public func bridgeURL(nonce: String) -> URL? {
++        guard nonce.utf8.count == 43 else {
++            return nil
++        }
++        var components = URLComponents()
++        components.scheme = "https"
++        components.host = self.host
++        components.path = self.base
++        components.queryItems = [URLQueryItem(name: "bridge", value: self.bridgeCapability())]
++        components.fragment = "android=\(nonce)"
++        return components.url
++    }
++}
++
++extension Data {
++    var webProxyBase64Url: String {
++        return self.base64EncodedString()
++            .replacingOccurrences(of: "+", with: "-")
++            .replacingOccurrences(of: "/", with: "_")
++            .replacingOccurrences(of: "=", with: "")
++    }
++}
+--- /dev/null
++++ b/submodules/WebProxyTransport/Linux/WebProxyControlMessage.swift
+@@ -0,0 +1,101 @@
++import CoreFoundation
++import Foundation
++
++enum WebProxyPageStatus: String, CaseIterable, Equatable {
++    case connecting
++    case reconnecting
++    case connected
++    case failed
++}
++
++enum WebProxyControlMessage: Equatable {
++    case initialize(nonce: String)
++    case status(WebProxyPageStatus)
++    case traffic(up: UInt64, down: UInt64)
++    case close
++
++    static func decode(_ value: String) throws -> WebProxyControlMessage {
++        guard value.utf8.count <= 4096,
++              let data = value.data(using: .utf8),
++              let object = try? JSONSerialization.jsonObject(with: data),
++              let dictionary = object as? [String: Any],
++              let type = dictionary["t"] as? String else {
++            throw WebProxyControlMessageError.invalidMessage
++        }
++
++        switch type {
++        case "tproxy-android-init":
++            guard Self.hasExactKeys(dictionary, ["nonce", "t", "v"]),
++                  Self.integer(dictionary["v"]) == 1,
++                  let nonce = dictionary["nonce"] as? String,
++                  Self.isCanonicalNonce(nonce) else {
++                throw WebProxyControlMessageError.invalidInitialization
++            }
++            return .initialize(nonce: nonce)
++        case "status":
++            guard Self.hasExactKeys(dictionary, ["state", "t"]),
++                  let rawStatus = dictionary["state"] as? String,
++                  let status = WebProxyPageStatus(rawValue: rawStatus) else {
++                throw WebProxyControlMessageError.invalidMessage
++            }
++            return .status(status)
++        case "traffic":
++            guard Self.hasExactKeys(dictionary, ["down", "t", "up"]),
++                  let up = Self.trafficCount(dictionary["up"]),
++                  let down = Self.trafficCount(dictionary["down"]) else {
++                throw WebProxyControlMessageError.invalidMessage
++            }
++            return .traffic(up: up, down: down)
++        case "close":
++            guard Self.hasExactKeys(dictionary, ["t"]) else {
++                throw WebProxyControlMessageError.invalidMessage
++            }
++            return .close
++        default:
++            throw WebProxyControlMessageError.invalidMessage
++        }
++    }
++
++    private static func hasExactKeys(_ dictionary: [String: Any], _ keys: Set<String>) -> Bool {
++        return Set(dictionary.keys) == keys
++    }
++
++    private static func integer(_ value: Any?) -> UInt64? {
++        guard let number = value as? NSNumber,
++              CFGetTypeID(number) != CFBooleanGetTypeID() else {
++            return nil
++        }
++        let doubleValue = number.doubleValue
++        guard doubleValue.isFinite,
++              doubleValue >= 0.0,
++              doubleValue.rounded(.towardZero) == doubleValue,
++              doubleValue <= Double(UInt64.max) else {
++            return nil
++        }
++        return number.uint64Value
++    }
++
++    private static func trafficCount(_ value: Any?) -> UInt64? {
++        guard let value = Self.integer(value),
++              value <= UInt64(WebProxyProtocol.maximumQueuedBytes) else {
++            return nil
++        }
++        return value
++    }
++
++    private static func isCanonicalNonce(_ value: String) -> Bool {
++        guard value.utf8.count == 43 else { return false }
++        return value.utf8.allSatisfy { byte in
++            return (byte >= 48 && byte <= 57)
++                || (byte >= 65 && byte <= 90)
++                || (byte >= 97 && byte <= 122)
++                || byte == 45
++                || byte == 95
++        }
++    }
++}
++
++enum WebProxyControlMessageError: Error, Equatable {
++    case invalidMessage
++    case invalidInitialization
++}
+--- /dev/null
++++ b/submodules/WebProxyTransport/Linux/WebProxyDemandSet.swift
+@@ -0,0 +1,26 @@
++import Foundation
++
++/// Tracks which holders currently want the WEB carrier running.
++///
++/// The carrier is process-wide and serves every account, so start and stop must be
++/// idempotent: `set` reports whether this call actually changed the aggregate
++/// answer, letting the transport ignore the many no-op updates that arrive as
++/// individual accounts come and go.
++struct WebProxyDemandSet {
++    private var tokens = Set<AnyHashable>()
++
++    var isEmpty: Bool {
++        return self.tokens.isEmpty
++    }
++
++    /// Adds or removes one holder. Returns true when `isEmpty` flipped as a result.
++    mutating func set(_ token: AnyHashable, wanted: Bool) -> Bool {
++        let wasEmpty = self.tokens.isEmpty
++        if wanted {
++            self.tokens.insert(token)
++        } else {
++            self.tokens.remove(token)
++        }
++        return wasEmpty != self.tokens.isEmpty
++    }
++}
+--- /dev/null
++++ b/submodules/WebProxyTransport/Linux/WebProxyFrame.swift
+@@ -0,0 +1,135 @@
++import Foundation
++
++public enum WebProxyProtocol {
++    public static let headerSize = 8
++    public static let initialWindow = 4 * 1024 * 1024
++    public static let maximumPayload = 1024 * 1024
++    public static let maximumDataPayload = 64 * 1024
++    public static let defaultBatchSize = 2 * 1024 * 1024
++    public static let maximumBatchFrames = 4096
++    public static let maximumQueuedBytes = 32 * 1024 * 1024
++    public static let maximumQueuedItems = 16384
++    public static let tombstoneCount = 4096
++    public static let maximumStreamId: UInt32 = 0x00ff_ffff
++}
++
++public enum WebProxyFrameType: UInt8, CaseIterable {
++    case open = 0x01
++    case data = 0x02
++    case close = 0x03
++    case window = 0x04
++    case ping = 0x05
++    case pong = 0x06
++    case hello = 0x10
++    case welcome = 0x11
++    case bye = 0x1f
++}
++
++public struct WebProxyFrame: Equatable {
++    public let type: WebProxyFrameType
++    public let streamId: UInt32
++    public let payload: Data
++
++    public init(type: WebProxyFrameType, streamId: UInt32, payload: Data = Data()) {
++        self.type = type
++        self.streamId = streamId
++        self.payload = payload
++    }
++
++    public func validated() throws -> WebProxyFrame {
++        guard self.streamId <= WebProxyProtocol.maximumStreamId,
++              self.payload.count <= WebProxyProtocol.maximumPayload else {
++            throw WebProxyFrameError.invalidFrame
++        }
++        switch self.type {
++        case .open, .close:
++            guard self.streamId != 0 && self.payload.isEmpty else { throw WebProxyFrameError.invalidFrame }
++        case .data:
++            guard self.streamId != 0 && !self.payload.isEmpty else { throw WebProxyFrameError.invalidFrame }
++        case .window:
++            guard self.streamId != 0, self.payload.count == 4, self.windowDelta != 0 else { throw WebProxyFrameError.invalidFrame }
++        case .ping, .pong:
++            guard self.streamId == 0 else { throw WebProxyFrameError.invalidFrame }
++        case .hello:
++            guard self.streamId == 0 && self.payload == Data([1]) else { throw WebProxyFrameError.invalidFrame }
++        case .welcome:
++            guard self.streamId == 0 && self.payload.isEmpty else { throw WebProxyFrameError.invalidFrame }
++        case .bye:
++            guard self.streamId == 0 else { throw WebProxyFrameError.invalidFrame }
++        }
++        return self
++    }
++
++    public var windowDelta: UInt32? {
++        guard self.payload.count == 4 else { return nil }
++        return self.payload.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
++    }
++
++    public static func window(streamId: UInt32, delta: UInt32) -> WebProxyFrame {
++        return WebProxyFrame(type: .window, streamId: streamId, payload: Data([
++            UInt8((delta >> 24) & 0xff), UInt8((delta >> 16) & 0xff),
++            UInt8((delta >> 8) & 0xff), UInt8(delta & 0xff)
++        ]))
++    }
++}
++
++public enum WebProxyFrameError: Error, Equatable {
++    case invalidFrame
++    case unknownType
++    case bufferLimitExceeded
++}
++
++public enum WebProxyFrameEncoder {
++    public static func encode(_ frame: WebProxyFrame) throws -> Data {
++        let frame = try frame.validated()
++        let length = UInt32(frame.payload.count)
++        var data = Data(capacity: WebProxyProtocol.headerSize + frame.payload.count)
++        data.append(frame.type.rawValue)
++        data.append(UInt8((frame.streamId >> 16) & 0xff))
++        data.append(UInt8((frame.streamId >> 8) & 0xff))
++        data.append(UInt8(frame.streamId & 0xff))
++        data.append(UInt8((length >> 24) & 0xff))
++        data.append(UInt8((length >> 16) & 0xff))
++        data.append(UInt8((length >> 8) & 0xff))
++        data.append(UInt8(length & 0xff))
++        data.append(frame.payload)
++        return data
++    }
++}
++
++public final class WebProxyFrameDecoder {
++    private var buffer = Data()
++
++    public init() {
++    }
++
++    public func append(_ data: Data) throws -> [WebProxyFrame] {
++        let maximumBufferedSize = WebProxyProtocol.maximumQueuedBytes
++        guard self.buffer.count <= maximumBufferedSize,
++              data.count <= maximumBufferedSize - self.buffer.count else {
++            throw WebProxyFrameError.bufferLimitExceeded
++        }
++        self.buffer.append(data)
++        var result: [WebProxyFrame] = []
++        while self.buffer.count >= WebProxyProtocol.headerSize {
++            guard let type = WebProxyFrameType(rawValue: self.buffer[0]) else {
++                throw WebProxyFrameError.unknownType
++            }
++            let streamId = (UInt32(self.buffer[1]) << 16) | (UInt32(self.buffer[2]) << 8) | UInt32(self.buffer[3])
++            let length = (UInt32(self.buffer[4]) << 24) | (UInt32(self.buffer[5]) << 16) | (UInt32(self.buffer[6]) << 8) | UInt32(self.buffer[7])
++            guard length <= UInt32(WebProxyProtocol.maximumPayload) else {
++                throw WebProxyFrameError.invalidFrame
++            }
++            let frameLength = WebProxyProtocol.headerSize + Int(length)
++            guard self.buffer.count >= frameLength else { break }
++            let payload = self.buffer.subdata(in: WebProxyProtocol.headerSize ..< frameLength)
++            let frame = try WebProxyFrame(type: type, streamId: streamId, payload: payload).validated()
++            result.append(frame)
++            guard result.count <= WebProxyProtocol.maximumBatchFrames else {
++                throw WebProxyFrameError.bufferLimitExceeded
++            }
++            self.buffer.removeSubrange(0 ..< frameLength)
++        }
++        return result
++    }
++}
+--- /dev/null
++++ b/submodules/WebProxyTransport/Linux/WebProxySendBatcher.swift
+@@ -0,0 +1,39 @@
++import Foundation
++
++/// Decides how many queued frames to hand the bridge in one WebView message.
++///
++/// The bridge parses a multi-frame batch out of a single ArrayBuffer (its
++/// `splitFrames`/`frameBound` do the boundary walk), so coalescing collapses N
++/// cross-process `evaluateJavaScript` round trips into one. Two limits are the
++/// bridge's, not ours: it throws past 4096 frames, and its queue accounting is
++/// sized around the 2 MiB carrier batch.
++enum WebProxySendBatcher {
++    /// Number of leading frames from `pending` to send as one message.
++    ///
++    /// `isFirstMessage` forces a batch of one: the bridge routes the very first
++    /// ArrayBuffer to `createSession`, whose body must be the lone `HELLO` frame
++    /// and which the relay caps at 64 bytes.
++    static func batchCount(pending: [Data], isFirstMessage: Bool, maximumFrames: Int, maximumBytes: Int) -> Int {
++        guard !pending.isEmpty else {
++            return 0
++        }
++        if isFirstMessage {
++            return 1
++        }
++        var count = 0
++        var bytes = 0
++        for frame in pending {
++            if count == maximumFrames {
++                break
++            }
++            // The first frame always goes, even when it alone exceeds the byte
++            // budget — otherwise an oversized frame wedges the queue forever.
++            if count > 0 && bytes + frame.count > maximumBytes {
++                break
++            }
++            bytes += frame.count
++            count += 1
++        }
++        return max(1, count)
++    }
++}
+--- /dev/null
++++ b/submodules/WebProxyTransport/Linux/WebProxyTransport.swift
+@@ -0,0 +1,763 @@
++import Foundation
++import MtProtoKit
++import SwiftSignalKit
++
++public enum WebProxyCarrierStatus: Equatable {
++    case inactive
++    case connecting
++    case ready
++    case failed
++}
++
++public protocol WebProxyCarrier: AnyObject {
++    func apply(configuration: WebProxyConfiguration?)
++
++    func makeConnectionInterface(delegate: MTTcpConnectionInterfaceDelegate, delegateQueue: DispatchQueue) -> MTTcpConnectionInterface
++    var statusSignal: Signal<WebProxyCarrierStatus, NoError> { get }
++}
++
++public final class WebProxyTransport: WebProxyCarrier {
++    public static let shared = WebProxyTransport()
++
++    private enum CarrierState {
++        case inactive
++        case loading
++        case waitingForWelcome
++        case ready
++    }
++
++    private final class StreamState {
++        weak var connection: WebProxyStreamEndpoint?
++        var opened = false
++        var closing = false
++        var sendCredit = WebProxyProtocol.initialWindow
++        var receiveCredit = WebProxyProtocol.initialWindow
++        var pendingWrites: [Data] = []
++        var pendingWriteBytes = 0
++
++        init(connection: WebProxyStreamEndpoint) {
++            self.connection = connection
++        }
++    }
++
++    private let queue = DispatchQueue(label: "org.telegram.WebProxyTransport")
++    private let statusPromise = ValuePromise<WebProxyCarrierStatus>(.inactive, ignoreRepeated: true)
++
++    private var configuration: WebProxyConfiguration?
++    private var demand = WebProxyDemandSet()
++    /// Main-queue confined; never touched from `self.queue`.
++    private let makeCarrier: CarrierFactory?
++    private var carrier: LinuxPageCarrier?
++    private var carrierState: CarrierState = .inactive
++    private var generation: UInt64 = 0
++    private var nextStreamId: UInt32 = 1
++    private var streams: [UInt32: StreamState] = [:]
++    private var tombstones: [UInt32] = []
++    private var tombstoneSet = Set<UInt32>()
++    private var queuedBytes = 0
++    private var queuedItems = 0
++    private var incomingBytes = 0
++    private var retryAttempt = 0
++    private var retryWorkItem: DispatchWorkItem?
++    private var handshakeTimeoutWorkItem: DispatchWorkItem?
++    private var stableResetWorkItem: DispatchWorkItem?
++    private var decoder = WebProxyFrameDecoder()
++    private var lastPageStatus: WebProxyPageStatus?
++    private var testPage: ((WebProxyFrame) -> Void)?
++
++    init(makeCarrier: CarrierFactory? = nil) {
++        self.makeCarrier = makeCarrier
++    }
++
++    /// Stands a page in for the web view, for tests: frames sent go to `page`, and the carrier is ready.
++    func attachTestPage(configuration: WebProxyConfiguration, page: @escaping (WebProxyFrame) -> Void) {
++        self.queue.sync {
++            self.configuration = configuration
++            self.testPage = page
++            self.carrierState = .ready
++        }
++    }
++
++    func receiveFromTestPage(_ frame: WebProxyFrame) {
++        self.queue.async {
++            self.receive(frame: frame)
++        }
++    }
++
++    func restartTestPage() {
++        self.queue.sync {
++            self.stopCarrier(reportInactive: false)
++            self.carrierState = .ready
++        }
++    }
++
++    public var statusSignal: Signal<WebProxyCarrierStatus, NoError> {
++        return self.statusPromise.get()
++    }
++
++    public func apply(configuration: WebProxyConfiguration?) {
++        self.queue.async {
++            guard self.configuration != configuration else { return }
++            if configuration == nil {
++                WebProxyDiagnostics.info("configuration disabled")
++            } else {
++                WebProxyDiagnostics.info("configuration applied")
++            }
++            self.configuration = configuration
++            self.stopCarrier(reportInactive: false)
++            self.retryAttempt = 0
++            self.updateCarrierActivation()
++        }
++    }
++
++    /// Registers or releases one holder's interest in the carrier. Idempotent per token.
++    public func setCarrierDemand(_ token: AnyHashable, wanted: Bool) {
++        self.queue.async {
++            guard self.demand.set(token, wanted: wanted) else { return }
++            if wanted {
++                self.retryAttempt = 0
++            }
++            self.updateCarrierActivation()
++        }
++    }
++
++    /// The carrier runs exactly while a configuration is present and someone wants it.
++    private func updateCarrierActivation() {
++        if self.configuration != nil && !self.demand.isEmpty {
++            guard self.carrierState == .inactive, self.retryWorkItem == nil else { return }
++            self.startCarrier()
++        } else {
++            self.stopCarrier(reportInactive: true)
++        }
++    }
++
++    public func makeConnectionInterface(delegate: MTTcpConnectionInterfaceDelegate, delegateQueue: DispatchQueue) -> MTTcpConnectionInterface {
++        return WebProxyConnectionInterface(transport: self, delegate: delegate, delegateQueue: delegateQueue)
++    }
++
++    /// A stream for a host that frames and paces the bytes itself (the Rust MTProto engine): it gets
++    /// them as they arrive, on `queue`, and gives receive credit back with `WebProxyRawStream.consumed`
++    /// once it took them; `sent` reports bytes handed to the carrier. It opens with the carrier, or
++    /// closes with `.timeout` after `timeout`.
++    public func openRawStream(timeout: TimeInterval, queue: DispatchQueue, opened: @escaping () -> Void, received: @escaping (Data) -> Void, sent: @escaping (Int) -> Void, closed: @escaping (Error?) -> Void) -> WebProxyRawStream {
++        let stream = WebProxyRawStream(transport: self, queue: queue, opened: opened, received: received, sent: sent, closed: closed)
++        self.open(stream, timeout: timeout)
++        return stream
++    }
++
++    fileprivate func consumed(_ endpoint: WebProxyRawStream, count: Int) {
++        guard count > 0 else { return }
++        self.queue.async {
++            guard let streamId = endpoint.streamId,
++                  let stream = self.streams[streamId],
++                  stream.connection === endpoint else { return }
++            endpoint.noteConsumed(count)
++            self.grantWindow(streamId: streamId, consumed: count)
++        }
++    }
++
++    fileprivate func open(_ connection: WebProxyStreamEndpoint, timeout: TimeInterval) {
++        self.queue.async {
++            guard self.configuration != nil, self.nextStreamId <= WebProxyProtocol.maximumStreamId else {
++                connection.transportDidClose(error: WebProxyTransportError.unavailable)
++                if self.nextStreamId > WebProxyProtocol.maximumStreamId {
++                    self.failCarrier(.streamIdExhausted)
++                }
++                return
++            }
++            let streamId = self.nextStreamId
++            self.nextStreamId += 1
++            self.streams[streamId] = StreamState(connection: connection)
++            connection.assign(streamId: streamId)
++            if self.carrierState == .ready {
++                self.openStream(streamId)
++            }
++            if timeout >= 0.0 {
++                self.queue.asyncAfter(deadline: .now() + timeout) {
++                    guard let stream = self.streams[streamId],
++                          stream.connection === connection,
++                          !stream.opened else { return }
++                    self.closeStream(streamId, sendClose: false, error: WebProxyTransportError.timeout)
++                }
++            }
++        }
++    }
++
++    fileprivate func write(_ connection: WebProxyStreamEndpoint, data: Data) {
++        guard !data.isEmpty else { return }
++        self.queue.async {
++            guard let streamId = connection.streamId,
++                  let stream = self.streams[streamId],
++                  stream.connection === connection,
++                  !stream.closing else { return }
++            let newStreamBytes = stream.pendingWriteBytes + data.count
++            let newGlobalBytes = self.queuedBytes + data.count
++            guard newStreamBytes <= 8 * 1024 * 1024,
++                  newGlobalBytes <= WebProxyProtocol.maximumQueuedBytes,
++                  stream.pendingWrites.count < WebProxyProtocol.maximumQueuedItems,
++                  self.queuedItems < WebProxyProtocol.maximumQueuedItems else {
++                self.closeStream(streamId, sendClose: true, error: WebProxyTransportError.queueLimitExceeded)
++                return
++            }
++            stream.pendingWrites.append(data)
++            stream.pendingWriteBytes = newStreamBytes
++            self.queuedBytes = newGlobalBytes
++            self.queuedItems += 1
++            self.flushWrites(streamId)
++        }
++    }
++
++    fileprivate func read(_ connection: WebProxyConnectionInterface, length: Int, timeout: TimeInterval, tag: Int) {
++        self.queue.async {
++            guard let streamId = connection.streamId,
++                  let stream = self.streams[streamId],
++                  stream.connection === connection else { return }
++            let consumed = connection.enqueueRead(length: length, tag: tag)
++            self.incomingBytes = max(0, self.incomingBytes - consumed)
++            self.grantWindow(streamId: streamId, consumed: consumed)
++            if timeout >= 0.0, connection.hasPendingRead(tag: tag) {
++                self.queue.asyncAfter(deadline: .now() + timeout) {
++                    guard connection.hasPendingRead(tag: tag),
++                          connection.streamId == streamId else { return }
++                    self.closeStream(streamId, sendClose: true, error: WebProxyTransportError.timeout)
++                }
++            }
++        }
++    }
++
++    fileprivate func close(_ connection: WebProxyStreamEndpoint) {
++        self.queue.async {
++            guard let streamId = connection.streamId,
++                  let stream = self.streams[streamId],
++                  stream.connection === connection else {
++                connection.transportDidClose(error: nil)
++                return
++            }
++            self.closeStream(streamId, sendClose: true, error: nil)
++        }
++    }
++
++    private func startCarrier() {
++        guard let configuration = self.configuration else { return }
++        self.generation &+= 1
++        let generation = self.generation
++        self.carrierState = .loading
++        self.statusPromise.set(.connecting)
++        let timeoutWorkItem = DispatchWorkItem { [weak self] in
++            guard let self, self.generation == generation, self.carrierState != .ready else { return }
++            self.failCarrier(.initializationTimeout)
++        }
++        self.handshakeTimeoutWorkItem = timeoutWorkItem
++        self.queue.asyncAfter(deadline: .now() + 25.0, execute: timeoutWorkItem)
++        DispatchQueue.main.async { [weak self] in
++            guard let self else { return }
++            guard let makeCarrier = self.makeCarrier, let carrier = makeCarrier(
++                configuration,
++                generation,
++                { [weak self] generation, message in
++                    self?.queue.async { self?.receive(message: message, generation: generation) }
++                },
++                { [weak self] generation, reason in
++                    self?.queue.async {
++                        guard self?.generation == generation else { return }
++                        self?.failCarrier(reason)
++                    }
++                }
++            ) else {
++                self.queue.async { self.failCarrier(.construction) }
++                return
++            }
++            self.queue.async {
++                guard self.generation == generation, self.configuration == configuration else {
++                    DispatchQueue.main.async {
++
++                        carrier.invalidate()
++                    }
++                    return
++                }
++                self.carrier = carrier
++                WebProxyDiagnostics.info("webview carrier created")
++                DispatchQueue.main.async {
++
++                    carrier.start()
++                }
++            }
++        }
++    }
++
++    private func stopCarrier(reportInactive: Bool) {
++        self.retryWorkItem?.cancel()
++        self.retryWorkItem = nil
++        self.handshakeTimeoutWorkItem?.cancel()
++        self.handshakeTimeoutWorkItem = nil
++        self.stableResetWorkItem?.cancel()
++        self.stableResetWorkItem = nil
++        self.generation &+= 1
++        let carrier = self.carrier
++        self.carrier = nil
++        self.carrierState = .inactive
++        for (_, stream) in self.streams {
++            stream.connection?.transportDidClose(error: WebProxyTransportError.carrierClosed)
++        }
++        self.streams.removeAll()
++        self.tombstones.removeAll()
++        self.tombstoneSet.removeAll()
++        self.queuedBytes = 0
++        self.queuedItems = 0
++        self.incomingBytes = 0
++        self.nextStreamId = 1
++        self.decoder = WebProxyFrameDecoder()
++        self.lastPageStatus = nil
++        DispatchQueue.main.async {
++
++            carrier?.invalidate()
++        }
++        if reportInactive {
++            self.statusPromise.set(.inactive)
++        }
++    }
++
++    private func failCarrier(_ reason: WebProxyCarrierFailure) {
++        guard self.configuration != nil else { return }
++        WebProxyDiagnostics.failure(reason)
++        self.statusPromise.set(.failed)
++        self.stopCarrier(reportInactive: false)
++        guard self.configuration != nil, !self.demand.isEmpty else { return }
++        let delay = min(30.0, pow(2.0, Double(self.retryAttempt)))
++        self.retryAttempt = min(self.retryAttempt + 1, 6)
++        let jitter = Double.random(in: 0 ... min(1.0, delay * 0.2))
++        let workItem = DispatchWorkItem { [weak self] in
++            guard let self, self.configuration != nil else { return }
++            self.retryWorkItem = nil
++            self.startCarrier()
++        }
++        self.retryWorkItem = workItem
++        self.queue.asyncAfter(deadline: .now() + delay + jitter, execute: workItem)
++    }
++
++    private func receive(message: WebProxyPageMessage, generation: UInt64) {
++        guard generation == self.generation else { return }
++        switch message {
++        case let .control(value):
++            let control: WebProxyControlMessage
++            do {
++                control = try WebProxyControlMessage.decode(value)
++            } catch WebProxyControlMessageError.invalidInitialization {
++                self.failCarrier(.invalidInitialization)
++                return
++            } catch {
++                self.failCarrier(.invalidControlMessage)
++                return
++            }
++
++            switch control {
++            case let .initialize(nonce):
++                guard self.carrierState == .loading, nonce == self.carrier?.nonce else {
++                    self.failCarrier(.invalidInitialization)
++                    return
++                }
++                WebProxyDiagnostics.info("page initialization accepted")
++                self.carrierState = .waitingForWelcome
++                self.send(frame: WebProxyFrame(type: .hello, streamId: 0, payload: Data([1])))
++                WebProxyDiagnostics.info("hello sent")
++            case let .status(status):
++                if self.lastPageStatus != status {
++                    self.lastPageStatus = status
++                    WebProxyDiagnostics.pageStatus(status)
++                }
++            case .traffic:
++                break
++            case .close:
++                self.failCarrier(.remoteClose)
++            }
++        case let .binary(data):
++            guard let frames = try? self.decoder.append(data) else {
++                self.failCarrier(.frameDecode)
++                return
++            }
++            for frame in frames {
++                self.receive(frame: frame)
++            }
++        }
++    }
++
++    private func receive(frame: WebProxyFrame) {
++        if self.carrierState != .ready && !(self.carrierState == .waitingForWelcome && frame.type == .welcome) {
++            self.failCarrier(.protocolViolation)
++            return
++        }
++        switch frame.type {
++        case .welcome:
++            guard self.carrierState == .waitingForWelcome else {
++                self.failCarrier(.protocolViolation)
++                return
++            }
++            self.carrierState = .ready
++            self.handshakeTimeoutWorkItem?.cancel()
++            self.handshakeTimeoutWorkItem = nil
++            let generation = self.generation
++            let stableResetWorkItem = DispatchWorkItem { [weak self] in
++                guard let self, self.generation == generation, self.carrierState == .ready else { return }
++                self.retryAttempt = 0
++                self.stableResetWorkItem = nil
++            }
++            self.stableResetWorkItem = stableResetWorkItem
++            self.queue.asyncAfter(deadline: .now() + 30.0, execute: stableResetWorkItem)
++            self.statusPromise.set(.ready)
++            WebProxyDiagnostics.info("welcome accepted; carrier ready")
++            for streamId in self.streams.keys.sorted() {
++                self.openStream(streamId)
++            }
++        case .data:
++            guard self.carrierState == .ready else { self.failCarrier(.protocolViolation); return }
++            guard let stream = self.streams[frame.streamId] else {
++                if !self.tombstoneSet.contains(frame.streamId) { self.failCarrier(.protocolViolation) }
++                return
++            }
++            guard frame.payload.count <= stream.receiveCredit else {
++                self.closeStream(frame.streamId, sendClose: true, error: WebProxyTransportError.flowControlViolation)
++                return
++            }
++            stream.receiveCredit -= frame.payload.count
++            guard let connection = stream.connection else {
++                self.closeStream(frame.streamId, sendClose: true, error: nil)
++                return
++            }
++            let consumed = connection.enqueueIncoming(frame.payload)
++            if !connection.paced {
++                self.incomingBytes += frame.payload.count
++                guard connection.bufferedIncomingBytes <= 8 * 1024 * 1024,
++                      self.incomingBytes - consumed <= WebProxyProtocol.maximumQueuedBytes else {
++                    self.incomingBytes = max(0, self.incomingBytes - consumed)
++                    self.closeStream(frame.streamId, sendClose: true, error: WebProxyTransportError.queueLimitExceeded)
++                    return
++                }
++                self.incomingBytes = max(0, self.incomingBytes - consumed)
++            }
++            self.grantWindow(streamId: frame.streamId, consumed: consumed)
++        case .window:
++            guard let delta = frame.windowDelta, let stream = self.streams[frame.streamId] else {
++                if !self.tombstoneSet.contains(frame.streamId) { self.failCarrier(.protocolViolation) }
++                return
++            }
++            guard UInt64(stream.sendCredit) + UInt64(delta) <= UInt64(UInt32.max) else {
++                self.closeStream(frame.streamId, sendClose: true, error: WebProxyTransportError.flowControlViolation)
++                return
++            }
++            stream.sendCredit += Int(delta)
++            self.flushWrites(frame.streamId)
++        case .close:
++            if self.streams[frame.streamId] != nil {
++                self.closeStream(frame.streamId, sendClose: false, error: nil)
++            } else if !self.tombstoneSet.contains(frame.streamId) {
++                self.failCarrier(.protocolViolation)
++            }
++        case .ping:
++            self.send(frame: WebProxyFrame(type: .pong, streamId: 0, payload: frame.payload))
++        case .pong:
++            break
++        case .bye:
++            self.failCarrier(.remoteClose)
++        case .open, .hello:
++            self.failCarrier(.protocolViolation)
++        }
++    }
++
++    private func openStream(_ streamId: UInt32) {
++        guard self.carrierState == .ready,
++              let stream = self.streams[streamId],
++              !stream.opened,
++              !stream.closing else { return }
++        stream.opened = true
++        self.send(frame: WebProxyFrame(type: .open, streamId: streamId))
++        stream.connection?.transportDidOpen()
++        self.flushWrites(streamId)
++    }
++
++    private func flushWrites(_ streamId: UInt32) {
++        guard self.carrierState == .ready,
++              let stream = self.streams[streamId],
++              stream.opened,
++              !stream.closing else { return }
++        while stream.sendCredit > 0, !stream.pendingWrites.isEmpty {
++            let data = stream.pendingWrites.removeFirst()
++            let count = min(data.count, stream.sendCredit, WebProxyProtocol.maximumDataPayload)
++            let chunk = data.prefix(count)
++            if count < data.count {
++                stream.pendingWrites.insert(Data(data.dropFirst(count)), at: 0)
++            } else {
++                self.queuedItems -= 1
++            }
++            stream.pendingWriteBytes -= count
++            self.queuedBytes -= count
++            stream.sendCredit -= count
++            self.send(frame: WebProxyFrame(type: .data, streamId: streamId, payload: Data(chunk)))
++            stream.connection?.transportDidSend(count)
++        }
++    }
++
++    private func grantWindow(streamId: UInt32, consumed: Int) {
++        guard consumed > 0, let stream = self.streams[streamId] else { return }
++        stream.receiveCredit += consumed
++        var remaining = consumed
++        while remaining > 0 {
++            let delta = UInt32(min(remaining, Int(UInt32.max)))
++            self.send(frame: .window(streamId: streamId, delta: delta))
++            remaining -= Int(delta)
++        }
++    }
++
++    private func closeStream(_ streamId: UInt32, sendClose: Bool, error: Error?) {
++        guard let stream = self.streams.removeValue(forKey: streamId) else { return }
++        stream.closing = true
++        self.queuedBytes -= stream.pendingWriteBytes
++        self.queuedItems -= stream.pendingWrites.count
++        if let connection = stream.connection, !connection.paced {
++            self.incomingBytes = max(0, self.incomingBytes - connection.bufferedIncomingBytes)
++        }
++        if sendClose, stream.opened, self.carrierState == .ready {
++            self.send(frame: WebProxyFrame(type: .close, streamId: streamId))
++        }
++        self.addTombstone(streamId)
++        stream.connection?.transportDidClose(error: error)
++    }
++
++    private func addTombstone(_ streamId: UInt32) {
++        self.tombstones.append(streamId)
++        self.tombstoneSet.insert(streamId)
++        if self.tombstones.count > WebProxyProtocol.tombstoneCount {
++            self.tombstoneSet.remove(self.tombstones.removeFirst())
++        }
++    }
++
++    private func send(frame: WebProxyFrame) {
++        if let testPage = self.testPage {
++            testPage(frame)
++            return
++        }
++        guard let data = try? WebProxyFrameEncoder.encode(frame), let carrier = self.carrier else {
++            self.failCarrier(.protocolViolation)
++            return
++        }
++        DispatchQueue.main.async { carrier.send(data: data) }
++    }
++}
++
++/// One end of a carrier stream: the MtProtoKit connection interface, or a raw stream.
++fileprivate protocol WebProxyStreamEndpoint: AnyObject {
++    var streamId: UInt32? { get }
++    var bufferedIncomingBytes: Int { get }
++    /// The owner paces receiving itself: its bytes are bounded by its own window, not the overall cap.
++    var paced: Bool { get }
++    func assign(streamId: UInt32)
++    func transportDidOpen()
++    /// Takes received bytes; returns how many were consumed at once, the credit to give back now.
++    func enqueueIncoming(_ data: Data) -> Int
++    /// `count` more of its bytes went to the carrier.
++    func transportDidSend(_ count: Int)
++    func transportDidClose(error: Error?)
++}
++
++/// A carrier stream handed to its owner byte for byte (see `WebProxyTransport.openRawStream`).
++/// Transport state is touched on the transport's queue only; the handlers run on the owner's queue.
++public final class WebProxyRawStream: WebProxyStreamEndpoint {
++    private unowned let transport: WebProxyTransport
++    private let handlerQueue: DispatchQueue
++    private let opened: () -> Void
++    private let received: (Data) -> Void
++    private let sent: (Int) -> Void
++    private let closed: (Error?) -> Void
++    fileprivate var streamId: UInt32?
++    fileprivate let paced = true
++    fileprivate private(set) var bufferedIncomingBytes = 0
++    private var isClosed = false
++
++    fileprivate init(transport: WebProxyTransport, queue: DispatchQueue, opened: @escaping () -> Void, received: @escaping (Data) -> Void, sent: @escaping (Int) -> Void, closed: @escaping (Error?) -> Void) {
++        self.transport = transport
++        self.handlerQueue = queue
++        self.opened = opened
++        self.received = received
++        self.sent = sent
++        self.closed = closed
++    }
++
++    public func write(_ data: Data) {
++        self.transport.write(self, data: data)
++    }
++
++    /// The owner took `count` more of the received bytes: the relay may send that much more.
++    public func consumed(_ count: Int) {
++        self.transport.consumed(self, count: count)
++    }
++
++    public func close() {
++        self.transport.close(self)
++    }
++
++    fileprivate func assign(streamId: UInt32) {
++        self.streamId = streamId
++    }
++
++    fileprivate func noteConsumed(_ count: Int) {
++        self.bufferedIncomingBytes = max(0, self.bufferedIncomingBytes - count)
++    }
++
++    fileprivate func transportDidOpen() {
++        guard !self.isClosed else { return }
++        let opened = self.opened
++        self.handlerQueue.async {
++            opened()
++        }
++    }
++
++    fileprivate func enqueueIncoming(_ data: Data) -> Int {
++        guard !self.isClosed else { return 0 }
++        self.bufferedIncomingBytes += data.count
++        let received = self.received
++        self.handlerQueue.async {
++            received(data)
++        }
++        return 0
++    }
++
++    fileprivate func transportDidSend(_ count: Int) {
++        guard !self.isClosed else { return }
++        let sent = self.sent
++        self.handlerQueue.async {
++            sent(count)
++        }
++    }
++
++    fileprivate func transportDidClose(error: Error?) {
++        guard !self.isClosed else { return }
++        self.isClosed = true
++        let closed = self.closed
++        self.handlerQueue.async {
++            closed(error)
++        }
++    }
++}
++
++public enum WebProxyTransportError: Error {
++    case unavailable
++    case carrierClosed
++    case queueLimitExceeded
++    case flowControlViolation
++    case timeout
++}
++
++public final class WebProxyConnectionInterface: NSObject, MTTcpConnectionInterface, WebProxyStreamEndpoint {
++    private struct ReadRequest {
++        let length: Int
++        let tag: Int
++    }
++
++    private weak var delegate: MTTcpConnectionInterfaceDelegate?
++    private let delegateQueue: DispatchQueue
++    private unowned let transport: WebProxyTransport
++    fileprivate var streamId: UInt32?
++    fileprivate var bufferedIncomingBytes: Int { self.incoming.count }
++    fileprivate var paced: Bool { false }
++    private var incoming = Data()
++    private var reads: [ReadRequest] = []
++    private var closed = false
++
++    fileprivate init(transport: WebProxyTransport, delegate: MTTcpConnectionInterfaceDelegate, delegateQueue: DispatchQueue) {
++        self.transport = transport
++        self.delegate = delegate
++        self.delegateQueue = delegateQueue
++    }
++
++    /// Marks this as the WEB carrier so `MTTcpConnection` can pair it with
++    /// `MTSocksProxySettings.webProxy`. `connect(toHost:onPort:...)` below ignores both,
++    /// which is exactly why a connection with a real address to reach must not get one.
++    public func isWebProxyCarrier() -> Bool {
++        return true
++    }
++
++    public func setGetLogPrefix(_ getLogPrefix: (() -> String)?) {
++    }
++
++    public func setUsageCalculationInfo(_ usageCalculationInfo: MTNetworkUsageCalculationInfo?) {
++    }
++
++    public func connect(toHost inHost: String, onPort port: UInt16, viaInterface inInterface: String?, withTimeout timeout: TimeInterval, error errPtr: UnsafeMutablePointer<NSError?>?) -> Bool {
++        self.transport.open(self, timeout: timeout)
++        return true
++    }
++
++    public func write(_ data: Data) {
++        self.transport.write(self, data: data)
++    }
++
++    public func readData(toLength length: UInt, withTimeout timeout: TimeInterval, tag: Int) {
++        guard length <= UInt(Int.max) else { return }
++        self.transport.read(self, length: Int(length), timeout: timeout, tag: tag)
++    }
++
++    public func disconnect() {
++        self.transport.close(self)
++    }
++
++    public func resetDelegate() {
++        self.delegate = nil
++    }
++
++    fileprivate func assign(streamId: UInt32) {
++        self.streamId = streamId
++    }
++
++    fileprivate func transportDidSend(_ count: Int) {
++    }
++
++    fileprivate func transportDidOpen() {
++        guard !self.closed else { return }
++        let delegate = self.delegate
++        self.delegateQueue.async { [weak delegate] in
++            delegate?.connectionInterfaceDidConnect()
++        }
++    }
++
++    fileprivate func enqueueIncoming(_ data: Data) -> Int {
++        guard !self.closed else { return 0 }
++        self.incoming.append(data)
++        return self.drainReads()
++    }
++
++    fileprivate func enqueueRead(length: Int, tag: Int) -> Int {
++        guard !self.closed, length > 0 else { return 0 }
++        self.reads.append(ReadRequest(length: length, tag: tag))
++        return self.drainReads()
++    }
++
++    fileprivate func hasPendingRead(tag: Int) -> Bool {
++        return self.reads.contains(where: { $0.tag == tag })
++    }
++
++    private func drainReads() -> Int {
++        var consumed = 0
++        while let request = self.reads.first, self.incoming.count >= request.length {
++            self.reads.removeFirst()
++            let data = self.incoming.prefix(request.length)
++            self.incoming.removeFirst(request.length)
++            consumed += request.length
++            let delegate = self.delegate
++            self.delegateQueue.async { [weak delegate] in
++                delegate?.connectionInterfaceDidReadPartialData(ofLength: UInt(request.length), tag: request.tag)
++                delegate?.connectionInterfaceDidRead(Data(data), withTag: request.tag, networkType: 0)
++            }
++        }
++        return consumed
++    }
++
++    fileprivate func transportDidClose(error: Error?) {
++        guard !self.closed else { return }
++        self.closed = true
++        self.incoming.removeAll()
++        self.reads.removeAll()
++        let delegate = self.delegate
++        self.delegateQueue.async { [weak delegate] in
++            delegate?.connectionInterfaceDidDisconnectWithError(error)
++        }
++    }
++}
+--- /dev/null
++++ b/submodules/WebProxyTransport/CSSL/module.modulemap
+@@ -0,0 +1 @@
++module CWebProxyTransportSSL [system] { header "shim.h" link "crypto" export * }
+\ No newline at end of file
+--- /dev/null
++++ b/submodules/WebProxyTransport/CSSL/shim.h
+@@ -0,0 +1,2 @@
++#include <openssl/evp.h>
++#include <openssl/hmac.h>
+--- /dev/null
++++ b/submodules/WebProxyTransport/LinuxTests/WebProxyDemandSetTests.swift
+@@ -0,0 +1,49 @@
++import XCTest
++@testable import WebProxyTransport
++
++final class WebProxyDemandSetTests: XCTestCase {
++    func testEmptyByDefault() {
++        let demand = WebProxyDemandSet()
++        XCTAssertTrue(demand.isEmpty)
++    }
++
++    func testFirstLeaseFlipsAndRepeatDoesNot() {
++        var demand = WebProxyDemandSet()
++        XCTAssertTrue(demand.set("a", wanted: true))
++        XCTAssertFalse(demand.isEmpty)
++        XCTAssertFalse(demand.set("a", wanted: true))
++        XCTAssertFalse(demand.isEmpty)
++    }
++
++    func testLastReleaseFlipsAndRepeatDoesNot() {
++        var demand = WebProxyDemandSet()
++        _ = demand.set("a", wanted: true)
++        XCTAssertTrue(demand.set("a", wanted: false))
++        XCTAssertTrue(demand.isEmpty)
++        XCTAssertFalse(demand.set("a", wanted: false))
++        XCTAssertTrue(demand.isEmpty)
++    }
++
++    func testSecondHolderKeepsItAliveUntilBothRelease() {
++        var demand = WebProxyDemandSet()
++        XCTAssertTrue(demand.set("a", wanted: true))
++        XCTAssertFalse(demand.set("b", wanted: true))
++        XCTAssertFalse(demand.set("a", wanted: false))
++        XCTAssertFalse(demand.isEmpty)
++        XCTAssertTrue(demand.set("b", wanted: false))
++        XCTAssertTrue(demand.isEmpty)
++    }
++
++    func testReleasingAnUnknownTokenIsInert() {
++        var demand = WebProxyDemandSet()
++        _ = demand.set("a", wanted: true)
++        XCTAssertFalse(demand.set("never-added", wanted: false))
++        XCTAssertFalse(demand.isEmpty)
++    }
++
++    func testDistinctTokenTypesDoNotCollide() {
++        var demand = WebProxyDemandSet()
++        XCTAssertTrue(demand.set(UUID(), wanted: true))
++        XCTAssertFalse(demand.set(UUID(), wanted: true))
++    }
++}
+--- /dev/null
++++ b/submodules/WebProxyTransport/LinuxTests/WebProxyRawStreamTests.swift
+@@ -0,0 +1,205 @@
++import XCTest
++@testable import WebProxyTransport
++
++final class WebProxyRawStreamTests: XCTestCase {
++    private final class Page {
++        private let lock = NSLock()
++        private var frames: [WebProxyFrame] = []
++
++        func record(_ frame: WebProxyFrame) {
++            self.lock.lock()
++            self.frames.append(frame)
++            self.lock.unlock()
++        }
++
++        func sent(_ type: WebProxyFrameType, streamId: UInt32) -> [WebProxyFrame] {
++            self.lock.lock()
++            defer { self.lock.unlock() }
++            return self.frames.filter { $0.type == type && $0.streamId == streamId }
++        }
++
++        func dataBytes(streamId: UInt32) -> Int {
++            return self.sent(.data, streamId: streamId).reduce(0) { $0 + $1.payload.count }
++        }
++
++        func windowGranted(streamId: UInt32) -> Int {
++            return self.sent(.window, streamId: streamId).reduce(0) { $0 + Int($1.windowDelta ?? 0) }
++        }
++    }
++
++    private final class Owner {
++        let queue = DispatchQueue(label: "WebProxyRawStreamTests.owner")
++        private(set) var opened = false
++        private(set) var received = 0
++        private(set) var sent = 0
++        private(set) var closed: Error??
++        private(set) var closeCount = 0
++
++        func open(_ transport: WebProxyTransport, timeout: TimeInterval = 10.0) -> WebProxyRawStream {
++            return transport.openRawStream(timeout: timeout, queue: self.queue, opened: { [unowned self] in
++                self.opened = true
++            }, received: { [unowned self] data in
++                self.received += data.count
++            }, sent: { [unowned self] count in
++                self.sent += count
++            }, closed: { [unowned self] error in
++                self.closed = .some(error)
++                self.closeCount += 1
++            })
++        }
++
++        func settled<T>(_ read: () -> T) -> T {
++            return self.queue.sync(execute: read)
++        }
++    }
++
++    private func transport(_ page: Page) throws -> WebProxyTransport {
++        let configuration = try XCTUnwrap(WebProxyConfiguration(host: "proxy.example.com", secret: XCTUnwrap(WebProxyConfiguration.parseSecret("000102030405060708090a0b0c0d0e0f"))))
++        let transport = WebProxyTransport()
++        transport.attachTestPage(configuration: configuration, page: page.record)
++        return transport
++    }
++
++    private func wait(_ owner: Owner, timeout: TimeInterval = 5.0, until condition: @escaping () -> Bool) {
++        let deadline = Date().addingTimeInterval(timeout)
++        while Date() < deadline {
++            if owner.settled(condition) {
++                return
++            }
++            Thread.sleep(forTimeInterval: 0.005)
++        }
++        XCTFail("condition not met in \(timeout) s")
++    }
++
++    func testWritesAreConfirmedOnlyAsTheyLeaveWithinTheWindow() throws {
++        let page = Page()
++        let transport = try self.transport(page)
++        let owner = Owner()
++        let stream = owner.open(transport)
++        self.wait(owner) { owner.opened }
++        XCTAssertEqual(page.sent(.open, streamId: 1).count, 1)
++
++        let total = WebProxyProtocol.initialWindow + 100_000
++        stream.write(Data(count: total))
++        self.wait(owner) { owner.sent == WebProxyProtocol.initialWindow }
++        Thread.sleep(forTimeInterval: 0.05)
++        XCTAssertEqual(owner.settled { owner.sent }, WebProxyProtocol.initialWindow, "nothing past the window is confirmed")
++        XCTAssertEqual(page.dataBytes(streamId: 1), WebProxyProtocol.initialWindow)
++        XCTAssertTrue(page.sent(.data, streamId: 1).allSatisfy { $0.payload.count <= WebProxyProtocol.maximumDataPayload })
++
++        transport.receiveFromTestPage(.window(streamId: 1, delta: 60_000))
++        self.wait(owner) { owner.sent == WebProxyProtocol.initialWindow + 60_000 }
++        transport.receiveFromTestPage(.window(streamId: 1, delta: 60_000))
++        self.wait(owner) { owner.sent == total }
++        XCTAssertEqual(page.dataBytes(streamId: 1), total)
++    }
++
++    func testReceivedBytesAreGrantedBackWhenTheOwnerConsumesThem() throws {
++        let page = Page()
++        let transport = try self.transport(page)
++        let owner = Owner()
++        let stream = owner.open(transport)
++        self.wait(owner) { owner.opened }
++
++        transport.receiveFromTestPage(WebProxyFrame(type: .data, streamId: 1, payload: Data(count: 300_000)))
++        self.wait(owner) { owner.received == 300_000 }
++        Thread.sleep(forTimeInterval: 0.05)
++        XCTAssertEqual(page.windowGranted(streamId: 1), 0, "credit stays with the owner until it takes the bytes")
++
++        stream.consumed(200_000)
++        self.wait(owner) { page.windowGranted(streamId: 1) == 200_000 }
++        stream.consumed(100_000)
++        self.wait(owner) { page.windowGranted(streamId: 1) == 300_000 }
++    }
++
++    func testPacedStreamsAreBoundByTheirOwnWindowNotTheSharedCap() throws {
++        let page = Page()
++        let transport = try self.transport(page)
++        let count = WebProxyProtocol.maximumQueuedBytes / WebProxyProtocol.initialWindow + 1
++        let owners = (0 ..< count).map { _ in Owner() }
++        let streams = owners.map { $0.open(transport) }
++        for owner in owners {
++            self.wait(owner) { owner.opened }
++        }
++        let chunk = WebProxyProtocol.maximumPayload
++        for streamId in 1 ... UInt32(count) {
++            for _ in 0 ..< WebProxyProtocol.initialWindow / chunk {
++                transport.receiveFromTestPage(WebProxyFrame(type: .data, streamId: streamId, payload: Data(count: chunk)))
++            }
++        }
++        for owner in owners {
++            self.wait(owner) { owner.received == WebProxyProtocol.initialWindow }
++        }
++        for owner in owners {
++            XCTAssertNil(owner.settled { owner.closed }, "a full window held by its owner closes nothing")
++        }
++
++        transport.receiveFromTestPage(WebProxyFrame(type: .data, streamId: 1, payload: Data(count: 1)))
++        self.wait(owners[0]) { owners[0].closed != nil }
++        XCTAssertEqual(page.sent(.close, streamId: 1).count, 1, "a byte past the window breaks flow control")
++        _ = streams
++    }
++
++    func testARestartClosesTheStreamAndConfirmsNothingThatNeverLeft() throws {
++        let page = Page()
++        let transport = try self.transport(page)
++        let owner = Owner()
++        let stream = owner.open(transport)
++        self.wait(owner) { owner.opened }
++        stream.write(Data(count: WebProxyProtocol.initialWindow + 50_000))
++        self.wait(owner) { owner.sent == WebProxyProtocol.initialWindow }
++
++        transport.restartTestPage()
++        self.wait(owner) { owner.closed != nil }
++        XCTAssertTrue(owner.settled { owner.closed.flatMap { $0 } } is WebProxyTransportError)
++        Thread.sleep(forTimeInterval: 0.05)
++        XCTAssertEqual(owner.settled { owner.sent }, WebProxyProtocol.initialWindow)
++    }
++
++    func testAStreamFromBeforeARestartCannotTouchTheOneThatReusedItsId() throws {
++        let page = Page()
++        let transport = try self.transport(page)
++        let old = Owner()
++        let oldStream = old.open(transport)
++        self.wait(old) { old.opened }
++        transport.restartTestPage()
++        self.wait(old) { old.closed != nil }
++
++        let fresh = Owner()
++        let freshStream = fresh.open(transport)
++        self.wait(fresh) { fresh.opened }
++        XCTAssertEqual(page.sent(.open, streamId: 1).count, 2, "the new stream got id 1 again")
++
++        oldStream.write(Data(count: 1000))
++        oldStream.consumed(1000)
++        oldStream.close()
++        freshStream.write(Data(count: 10))
++        self.wait(fresh) { fresh.sent == 10 }
++        XCTAssertEqual(page.dataBytes(streamId: 1), 10, "only the new stream's bytes went")
++        XCTAssertEqual(page.windowGranted(streamId: 1), 0)
++        XCTAssertEqual(page.sent(.close, streamId: 1).count, 0)
++        XCTAssertNil(fresh.settled { fresh.closed })
++    }
++
++    func testTheRelayClosingTheStreamReachesTheOwnerOnce() throws {
++        let page = Page()
++        let transport = try self.transport(page)
++        let owner = Owner()
++        let stream = owner.open(transport)
++        self.wait(owner) { owner.opened }
++        transport.receiveFromTestPage(WebProxyFrame(type: .close, streamId: 1))
++        self.wait(owner) { owner.closed != nil }
++        XCTAssertNil(owner.settled { owner.closed.flatMap { $0 } })
++        stream.write(Data(count: 10))
++        stream.close()
++        transport.receiveFromTestPage(WebProxyFrame(type: .close, streamId: 1))
++        let next = Owner()
++        _ = next.open(transport)
++        self.wait(next) { next.opened }
++        XCTAssertEqual(page.sent(.open, streamId: 2).count, 1, "a late close for a closed stream leaves the carrier up")
++        XCTAssertEqual(page.dataBytes(streamId: 1), 0)
++        XCTAssertEqual(owner.settled { owner.sent }, 0)
++        XCTAssertEqual(owner.settled { owner.closeCount }, 1)
++        XCTAssertEqual(page.sent(.close, streamId: 1).count, 0, "a stream the relay closed is not closed back")
++    }
++}
+--- /dev/null
++++ b/submodules/WebProxyTransport/LinuxTests/WebProxySendBatcherTests.swift
+@@ -0,0 +1,60 @@
++import XCTest
++@testable import WebProxyTransport
++
++final class WebProxySendBatcherTests: XCTestCase {
++    private func frames(_ sizes: [Int]) -> [Data] {
++        return sizes.map { Data(count: $0) }
++    }
++
++    func testEmptyQueueBatchesNothing() {
++        XCTAssertEqual(WebProxySendBatcher.batchCount(pending: [], isFirstMessage: false, maximumFrames: 4096, maximumBytes: 2048), 0)
++    }
++
++    /// The relay's session-create body must be the lone HELLO frame; it caps that
++    /// request at 64 bytes, so the first message can never carry a batch.
++    func testFirstMessageIsAlwaysAlone() {
++        let pending = self.frames([16, 16, 16])
++        XCTAssertEqual(WebProxySendBatcher.batchCount(pending: pending, isFirstMessage: true, maximumFrames: 4096, maximumBytes: 2048), 1)
++    }
++
++    func testSubsequentMessagesCoalesce() {
++        let pending = self.frames([16, 16, 16])
++        XCTAssertEqual(WebProxySendBatcher.batchCount(pending: pending, isFirstMessage: false, maximumFrames: 4096, maximumBytes: 2048), 3)
++    }
++
++    func testStopsAtTheByteBudget() {
++        let pending = self.frames([600, 600, 600, 600])
++        XCTAssertEqual(WebProxySendBatcher.batchCount(pending: pending, isFirstMessage: false, maximumFrames: 4096, maximumBytes: 2048), 3)
++    }
++
++    func testStopsAtTheFrameBudget() {
++        let pending = self.frames([1, 1, 1, 1, 1])
++        XCTAssertEqual(WebProxySendBatcher.batchCount(pending: pending, isFirstMessage: false, maximumFrames: 2, maximumBytes: 2048), 2)
++    }
++
++    /// A single frame larger than the batch budget still has to go, or the queue wedges.
++    func testAnOversizedLeadingFrameIsSentAlone() {
++        let pending = self.frames([5000, 8])
++        XCTAssertEqual(WebProxySendBatcher.batchCount(pending: pending, isFirstMessage: false, maximumFrames: 4096, maximumBytes: 2048), 1)
++    }
++
++    func testNeverExceedsTheQueue() {
++        let pending = self.frames([8, 8])
++        XCTAssertEqual(WebProxySendBatcher.batchCount(pending: pending, isFirstMessage: false, maximumFrames: 4096, maximumBytes: 1 << 20), 2)
++    }
++
++    func testDefaultsMatchTheProtocolLimits() {
++        // 4096 frames is the bridge's hard cap: splitFrames throws past it.
++        XCTAssertEqual(WebProxyProtocol.maximumBatchFrames, 4096)
++        let pending = self.frames(Array(repeating: 8, count: 5000))
++        XCTAssertEqual(
++            WebProxySendBatcher.batchCount(
++                pending: pending,
++                isFirstMessage: false,
++                maximumFrames: WebProxyProtocol.maximumBatchFrames,
++                maximumBytes: WebProxyProtocol.defaultBatchSize
++            ),
++            4096
++        )
++    }
++}
+--- /dev/null
++++ b/submodules/WebProxyTransport/LinuxTests/WebProxyTransportTests.swift
+@@ -0,0 +1,288 @@
++import XCTest
++@testable import WebProxyTransport
++
++final class WebProxyTransportTests: XCTestCase {
++    func testServerControlHandshakeSequence() throws {
++        let nonce = String(repeating: "A", count: 43)
++        XCTAssertEqual(
++            try WebProxyControlMessage.decode(#"{"t":"status","state":"connecting"}"#),
++            .status(.connecting)
++        )
++        XCTAssertEqual(
++            try WebProxyControlMessage.decode(#"{"t":"tproxy-android-init","v":1,"nonce":"\#(nonce)"}"#),
++            .initialize(nonce: nonce)
++        )
++
++        let hello = WebProxyFrame(type: .hello, streamId: 0, payload: Data([1]))
++        XCTAssertEqual(try hello.validated(), hello)
++        let welcome = WebProxyFrame(type: .welcome, streamId: 0)
++        XCTAssertEqual(try WebProxyFrameDecoder().append(WebProxyFrameEncoder.encode(welcome)), [welcome])
++    }
++
++    func testAdvisoryControlMessages() throws {
++        for status in WebProxyPageStatus.allCases {
++            XCTAssertEqual(
++                try WebProxyControlMessage.decode(#"{"state":"\#(status.rawValue)","t":"status"}"#),
++                .status(status)
++            )
++        }
++        XCTAssertEqual(
++            try WebProxyControlMessage.decode(#"{"down":2097152,"t":"traffic","up":0}"#),
++            .traffic(up: 0, down: 2 * 1024 * 1024)
++        )
++        XCTAssertEqual(try WebProxyControlMessage.decode(#"{"t":"close"}"#), .close)
++    }
++
++    func testMalformedControlMessagesAreRejected() {
++        let nonce = String(repeating: "A", count: 43)
++        let invalidMessages = [
++            "not-json",
++            #"{"t":"unknown"}"#,
++            #"{"t":"status","state":"ready"}"#,
++            #"{"t":"status","state":"connecting","extra":1}"#,
++            #"{"t":"traffic","up":-1,"down":0}"#,
++            #"{"t":"traffic","up":1.5,"down":0}"#,
++            #"{"t":"traffic","up":true,"down":0}"#,
++            #"{"t":"traffic","up":33554433,"down":0}"#,
++            #"{"t":"close","reason":"provider-controlled"}"#,
++            #"{"t":"tproxy-android-init","v":2,"nonce":"\#(nonce)"}"#,
++            #"{"t":"tproxy-android-init","v":true,"nonce":"\#(nonce)"}"#,
++            #"{"t":"tproxy-android-init","v":1,"nonce":"short"}"#
++        ]
++        for value in invalidMessages {
++            XCTAssertThrowsError(try WebProxyControlMessage.decode(value), value)
++        }
++    }
++
++    private func plainSecret() throws -> Data {
++        return try XCTUnwrap(WebProxyConfiguration.parseSecret("000102030405060708090a0b0c0d0e0f"))
++    }
++
++    private func paddedSecret() throws -> Data {
++        return try XCTUnwrap(WebProxyConfiguration.parseSecret("dd000102030405060708090a0b0c0d0e0f"))
++    }
++
++    func testCapabilityVectors() throws {
++        let plain = try XCTUnwrap(WebProxyConfiguration(
++            host: "PROXY.EXAMPLE.COM",
++            secret: try self.plainSecret()
++        ))
++        XCTAssertEqual(plain.host, "proxy.example.com")
++        XCTAssertEqual(plain.path, "")
++        XCTAssertEqual(plain.bridgeCapability(), "MHLEY5PmW1GWqJkSrlmJpvJUiLhBH_QKy6yKg8a0JPk")
++
++        let padded = try XCTUnwrap(WebProxyConfiguration(
++            host: "proxy.example.com",
++            secret: try self.paddedSecret()
++        ))
++        XCTAssertEqual(padded.bridgeCapability(), "IpJrt3e7sKtzPyoXy6w-Zj6GGEvsvclN66JzQEfPYLA")
++
++        let prefixed = try XCTUnwrap(WebProxyConfiguration(
++            host: "PROXY.EXAMPLE.COM",
++            path: "dobry-cola-super-app",
++            secret: try self.plainSecret()
++        ))
++        XCTAssertEqual(prefixed.address, "proxy.example.com/dobry-cola-super-app")
++        XCTAssertEqual(prefixed.bridgeCapability(), "hHz99Xs93EN1j91G9gpNepXwGNNt5YdAFkEVk_LlqdQ")
++
++        let prefixedPadded = try XCTUnwrap(WebProxyConfiguration(
++            host: "proxy.example.com",
++            path: "dobry-cola-super-app",
++            secret: try self.paddedSecret()
++        ))
++        XCTAssertEqual(prefixedPadded.bridgeCapability(), "TGUkZaevsavLbHvlNWipnRoYxgzZ51ioWvbxgGT3wHo")
++    }
++
++    func testCapabilityIsBoundToThePath() throws {
++        let secret = try self.plainSecret()
++        let capability: (String) throws -> String = { path in
++            try XCTUnwrap(WebProxyConfiguration(host: "proxy.example.com", path: path, secret: secret)).bridgeCapability()
++        }
++        let root = try capability("")
++        let first = try capability("dobry-cola-super-app")
++        let second = try capability("other-app")
++        let nested = try capability("dobry-cola-super-app/v2")
++        let uppercased = try capability("Dobry-Cola-Super-App")
++        XCTAssertEqual(Set([root, first, second, nested, uppercased]).count, 5)
++    }
++
++    func testAddressParsing() throws {
++        let parsed = try XCTUnwrap(WebProxyConfiguration.canonicalAddress(" Proxy.Example.COM/My-App "))
++        XCTAssertEqual(parsed.host, "proxy.example.com")
++        XCTAssertEqual(parsed.path, "My-App")
++
++        XCTAssertEqual(WebProxyConfiguration.canonicalAddress("proxy.example.com/slug/")?.path, "slug")
++        XCTAssertEqual(WebProxyConfiguration.canonicalAddress("proxy.example.com/")?.path, "")
++        XCTAssertEqual(WebProxyConfiguration.canonicalAddress("proxy.example.com")?.path, "")
++        XCTAssertEqual(WebProxyConfiguration.canonicalAddress("proxy.example.com/a/b/c")?.path, "a/b/c")
++        XCTAssertEqual(WebProxyConfiguration.canonicalAddress("proxy.example.com/a_b-9")?.path, "a_b-9")
++
++        let invalid = [
++            "/slug",
++            "proxy.example.com//a",
++            "proxy.example.com//",
++            "proxy.example.com/a//b",
++            "proxy.example.com/-a",
++            "proxy.example.com/_a",
++            "proxy.example.com/a%2Fb",
++            "proxy.example.com/a.b",
++            "proxy.example.com/.",
++            "proxy.example.com/..",
++            "proxy.example.com/a b",
++            "proxy.example.com/\u{e4}",
++            "proxy.example.com/a/" + String(repeating: "b", count: 128),
++            "proxy.example.com:8443/slug",
++            "127.0.0.1/slug"
++        ]
++        for value in invalid {
++            XCTAssertNil(WebProxyConfiguration.canonicalAddress(value), value)
++        }
++
++        XCTAssertEqual(WebProxyConfiguration.canonicalPath(String(repeating: "a", count: 128)), String(repeating: "a", count: 128))
++        XCTAssertNil(WebProxyConfiguration.canonicalPath(String(repeating: "a", count: 129)))
++    }
++
++    func testBridgeURLUsesTheBase() throws {
++        let nonce = String(repeating: "A", count: 43)
++        let root = try XCTUnwrap(WebProxyConfiguration(host: "proxy.example.com", secret: try self.plainSecret()))
++        XCTAssertEqual(root.base, "/")
++        XCTAssertEqual(
++            root.bridgeURL(nonce: nonce)?.absoluteString,
++            "https://proxy.example.com/?bridge=MHLEY5PmW1GWqJkSrlmJpvJUiLhBH_QKy6yKg8a0JPk#android=\(nonce)"
++        )
++
++        let prefixed = try XCTUnwrap(WebProxyConfiguration(host: "proxy.example.com", path: "dobry-cola-super-app", secret: try self.plainSecret()))
++        XCTAssertEqual(prefixed.base, "/dobry-cola-super-app/")
++        XCTAssertEqual(
++            prefixed.bridgeURL(nonce: nonce)?.absoluteString,
++            "https://proxy.example.com/dobry-cola-super-app/?bridge=hHz99Xs93EN1j91G9gpNepXwGNNt5YdAFkEVk_LlqdQ#android=\(nonce)"
++        )
++    }
++
++    func testSecretAndHostValidation() {
++        XCTAssertNotNil(WebProxyConfiguration.parseSecret("000102030405060708090a0b0c0d0e0f"))
++        XCTAssertNotNil(WebProxyConfiguration.parseSecret("dd000102030405060708090a0b0c0d0e0f"))
++        XCTAssertNil(WebProxyConfiguration.parseSecret("ee000102030405060708090a0b0c0d0e0f"))
++        XCTAssertNil(WebProxyConfiguration.parseSecret("00"))
++        XCTAssertNil(WebProxyConfiguration.canonicalHost("user@example.com"))
++        XCTAssertNil(WebProxyConfiguration.canonicalHost("example.com:8443"))
++        XCTAssertEqual(WebProxyConfiguration.canonicalHost("Example.COM"), "example.com")
++        XCTAssertEqual(WebProxyConfiguration.canonicalHost("BÜCHER.example"), "xn--bcher-kva.example")
++        XCTAssertNil(WebProxyConfiguration.canonicalHost("127.0.0.1"))
++        XCTAssertNil(WebProxyConfiguration.canonicalHost("127.1"))
++        XCTAssertNil(WebProxyConfiguration.canonicalHost("0x7f.1"))
++        XCTAssertNil(WebProxyConfiguration.canonicalHost("0177.0.0.1"))
++        XCTAssertNil(WebProxyConfiguration.canonicalHost("1.2.3"))
++        XCTAssertNil(WebProxyConfiguration.canonicalHost("proxy.example.com/slug"))
++        XCTAssertEqual(WebProxyConfiguration.canonicalHost("3com.example"), "3com.example")
++    }
++
++    func testMarkedSecretRoundTrip() throws {
++        // BASE_PATH.md §3: `{ printf '\x70'; printf <secret> } | base64 | tr '+/' '-_' | tr -d '=\n'`
++        let vector = try XCTUnwrap(WebProxyConfiguration.parseMarkedSecret("cIVhlEBk_HMMv6RHNWLY7Fk"))
++        XCTAssertTrue(vector.isMarked)
++        XCTAssertEqual(vector.secret.map { String(format: "%02x", $0) }.joined(), "8561944064fc730cbfa4473562d8ec59")
++        XCTAssertEqual(WebProxyConfiguration.linkSecretString(vector.secret, path: "phcf2vfe7zgbrslg"), "cIVhlEBk_HMMv6RHNWLY7Fk")
++        XCTAssertEqual(WebProxyConfiguration.linkSecretString(vector.secret, path: ""), "8561944064fc730cbfa4473562d8ec59")
++
++        for hex in ["000102030405060708090a0b0c0d0e0f", "dd000102030405060708090a0b0c0d0e0f"] {
++            let secret = try XCTUnwrap(WebProxyConfiguration.parseSecret(hex))
++            let marked = WebProxyConfiguration.linkSecretString(secret, path: "slug")
++            let decoded = try XCTUnwrap(WebProxyConfiguration.parseMarkedSecret(marked))
++            XCTAssertTrue(decoded.isMarked)
++            XCTAssertEqual(decoded.secret, secret)
++            // The plain form decodes to the same bytes and reports itself unmarked.
++            XCTAssertEqual(try XCTUnwrap(WebProxyConfiguration.parseMarkedSecret(hex)).isMarked, false)
++        }
++
++        // A marked secret never changes the capability: the marker is a link encoding.
++        let plain = try XCTUnwrap(WebProxyConfiguration(host: "proxy.example.com", path: "dobry-cola-super-app", secret: try self.plainSecret()))
++        let viaMarker = try XCTUnwrap(WebProxyConfiguration(
++            host: "proxy.example.com",
++            path: "dobry-cola-super-app",
++            secret: try XCTUnwrap(WebProxyConfiguration.parseSecret("cAABAgMEBQYHCAkKCwwNDg8"))
++        ))
++        XCTAssertEqual(plain, viaMarker)
++        XCTAssertEqual(viaMarker.bridgeCapability(), "hHz99Xs93EN1j91G9gpNepXwGNNt5YdAFkEVk_LlqdQ")
++
++        // 0xDD is never the marker, and a marker with a non-secret remainder is rejected.
++        XCTAssertEqual(try XCTUnwrap(WebProxyConfiguration.parseSecret("dd000102030405060708090a0b0c0d0e0f")).count, 17)
++        XCTAssertNil(WebProxyConfiguration.parseSecret("70000102030405060708090a0b0c0d"))
++        XCTAssertNil(WebProxyConfiguration.parseSecret(""))
++    }
++
++    func testFrameGoldenVectorAndFragmentation() throws {
++        let frame = WebProxyFrame(type: .data, streamId: 0x010203, payload: Data([0xaa, 0xbb]))
++        let encoded = try WebProxyFrameEncoder.encode(frame)
++        XCTAssertEqual(encoded, Data([0x02, 0x01, 0x02, 0x03, 0, 0, 0, 2, 0xaa, 0xbb]))
++
++        for split in 0 ..< encoded.count {
++            let decoder = WebProxyFrameDecoder()
++            XCTAssertEqual(try decoder.append(encoded.prefix(split)), [])
++            XCTAssertEqual(try decoder.append(encoded.dropFirst(split)), [frame])
++        }
++    }
++
++    func testEveryFrameType() throws {
++        let frames: [WebProxyFrame] = [
++            .init(type: .open, streamId: 1),
++            .init(type: .data, streamId: 1, payload: Data([1])),
++            .init(type: .close, streamId: 1),
++            .window(streamId: 1, delta: 42),
++            .init(type: .ping, streamId: 0, payload: Data([7])),
++            .init(type: .pong, streamId: 0, payload: Data([7])),
++            .init(type: .hello, streamId: 0, payload: Data([1])),
++            .init(type: .welcome, streamId: 0),
++            .init(type: .bye, streamId: 0, payload: Data("bye".utf8))
++        ]
++        let encoded = try frames.reduce(into: Data()) { result, frame in
++            result.append(try WebProxyFrameEncoder.encode(frame))
++        }
++        XCTAssertEqual(try WebProxyFrameDecoder().append(encoded), frames)
++    }
++
++    func testMalformedFramesAreRejected() throws {
++        XCTAssertThrowsError(try WebProxyFrameEncoder.encode(.init(type: .open, streamId: 0)))
++        XCTAssertThrowsError(try WebProxyFrameEncoder.encode(.init(type: .data, streamId: 1)))
++        XCTAssertThrowsError(try WebProxyFrameEncoder.encode(.window(streamId: 1, delta: 0)))
++
++        var oversizedHeader = Data([0x02, 0, 0, 1, 0, 0x10, 0, 1])
++        oversizedHeader.append(0)
++        XCTAssertThrowsError(try WebProxyFrameDecoder().append(oversizedHeader))
++    }
++
++    func testLargeConcatenatedBatchIsDecoded() throws {
++        let payload = Data(repeating: 0x5a, count: WebProxyProtocol.maximumDataPayload)
++        let frames = (1 ... 20).map { WebProxyFrame(type: .data, streamId: UInt32($0), payload: payload) }
++        let encoded = try frames.reduce(into: Data()) { result, frame in
++            result.append(try WebProxyFrameEncoder.encode(frame))
++        }
++        XCTAssertGreaterThan(encoded.count, WebProxyProtocol.maximumPayload)
++        XCTAssertEqual(try WebProxyFrameDecoder().append(encoded), frames)
++    }
++
++    func testBatchFrameLimitIsEnforced() throws {
++        var encoded = Data()
++        for streamId in 1 ... (WebProxyProtocol.maximumBatchFrames + 1) {
++            encoded.append(try WebProxyFrameEncoder.encode(.init(type: .open, streamId: UInt32(streamId))))
++        }
++        XCTAssertThrowsError(try WebProxyFrameDecoder().append(encoded))
++    }
++
++    func testTruncatedAndRandomInputNeverEscapesDeclaredErrors() throws {
++        var state: UInt64 = 0x1234_5678_9abc_def0
++        func nextByte() -> UInt8 {
++            state = state &* 6364136223846793005 &+ 1
++            return UInt8(truncatingIfNeeded: state >> 32)
++        }
++
++        for length in 0 ... 512 {
++            let bytes = Data((0 ..< length).map { _ in nextByte() })
++            do {
++                _ = try WebProxyFrameDecoder().append(bytes)
++            } catch let error as WebProxyFrameError {
++                XCTAssertTrue([.invalidFrame, .unknownType, .bufferLimitExceeded].contains(error))
++            }
++        }
++    }
++}
+--- a/submodules/CryptoUtils/Package.swift
++++ b/submodules/CryptoUtils/Package.swift
+@@ -1,32 +1,3 @@
+-// swift-tools-version:5.5
+-// The swift-tools-version declares the minimum version of Swift required to build this package.
+-
++// swift-tools-version:5.9
+ import PackageDescription
+-
+-let package = Package(
+-    name: "CryptoUtils",
+-    platforms: [.macOS(.v10_13)],
+-    products: [
+-        // Products define the executables and libraries a package produces, and make them visible to other packages.
+-        .library(
+-            name: "CryptoUtils",
+-            targets: ["CryptoUtils"]),
+-    ],
+-    dependencies: [
+-        // Dependencies declare other packages that this package depends on.
+-        // .package(url: /* package url */, from: "1.0.0"),
+-    ],
+-    targets: [
+-        // Targets are the basic building blocks of a package. A target can define a module or a test suite.
+-        // Targets can depend on other targets in this package, and on products in packages this package depends on.
+-        .target(
+-            name: "CryptoUtils",
+-            dependencies: [],
+-            path: ".",
+-            exclude: ["BUILD"],
+-            publicHeadersPath: "PublicHeaders",
+-            cSettings: [
+-                .headerSearchPath("PublicHeaders")
+-            ]),
+-    ]
+-)
++let package = Package(name:"CryptoUtils",products:[.library(name:"CryptoUtils",targets:["CryptoUtils"])],targets:[.systemLibrary(name:"CCryptoUtilsSSL",path:"CSSL"),.target(name:"CryptoUtils", dependencies:["CCryptoUtilsSSL"],path:"Linux"),.testTarget(name:"CryptoUtilsLinuxTests",dependencies:["CryptoUtils"],path:"LinuxTests")])
+--- /dev/null
++++ b/submodules/CryptoUtils/Linux/Crypto.swift
+@@ -0,0 +1,71 @@
++import Foundation
++import CCryptoUtilsSSL
++
++private func digest(_ md: OpaquePointer?, _ bytes: UnsafeRawPointer, _ count: Int32) -> Data {
++    precondition(count >= 0 && md != nil)
++    var output = [UInt8](repeating: 0, count: Int(EVP_MAX_MD_SIZE))
++    var size: UInt32 = 0
++    let ok = EVP_Digest(bytes, Int(count), &output, &size, md, nil)
++    precondition(ok == 1)
++    return Data(output.prefix(Int(size)))
++}
++public func CryptoMD5(_ bytes: UnsafeRawPointer, _ count: Int32) -> Data { digest(EVP_md5(), bytes, count) }
++public func CryptoSHA1(_ bytes: UnsafeRawPointer, _ count: Int32) -> Data { digest(EVP_sha1(), bytes, count) }
++public func CryptoSHA256(_ bytes: UnsafeRawPointer, _ count: Int32) -> Data { digest(EVP_sha256(), bytes, count) }
++public func CryptoSHA512(_ bytes: UnsafeRawPointer, _ count: Int32) -> Data { digest(EVP_sha512(), bytes, count) }
++
++public final class IncrementalMD5 {
++    private let ctx: OpaquePointer
++    private var result: Data?
++    public init() {
++        ctx = EVP_MD_CTX_new()!
++        let ok = EVP_DigestInit_ex(ctx, EVP_md5(), nil)
++        precondition(ok == 1)
++    }
++    deinit { EVP_MD_CTX_free(ctx) }
++    public func update(_ data: Data) {
++        data.withUnsafeBytes { p in
++            if let bytes = p.baseAddress { append(bytes, p.count) }
++        }
++    }
++    private func append(_ bytes: UnsafeRawPointer, _ count: Int) {
++        precondition(result == nil && count >= 0)
++        let ok = EVP_DigestUpdate(ctx, bytes, count)
++        precondition(ok == 1)
++    }
++    public func update(_ bytes: UnsafeRawPointer, count: Int32) { append(bytes, Int(count)) }
++    public func complete() -> Data {
++        if let result { return result }
++        var output = [UInt8](repeating: 0, count: 16)
++        var size: UInt32 = 0
++        let ok = EVP_DigestFinal_ex(ctx, &output, &size)
++        precondition(ok == 1 && size == 16)
++        let value = Data(output)
++        result = value
++        return value
++    }
++}
++
++public func CryptoAES(_ encrypt: Bool, _ key: Data, _ iv: Data, _ data: Data) -> Data? {
++    guard key.count == 32, iv.count == 16, data.count.isMultiple(of:16),
++          let count = Int32(exactly:data.count), let ctx = EVP_CIPHER_CTX_new() else { return nil }
++    defer { EVP_CIPHER_CTX_free(ctx) }
++    let initialized = key.withUnsafeBytes { k in
++        iv.withUnsafeBytes { i in
++            EVP_CipherInit_ex(ctx, EVP_aes_256_cbc(), nil, k.bindMemory(to:UInt8.self).baseAddress,
++                              i.bindMemory(to:UInt8.self).baseAddress, encrypt ? 1 : 0)
++        }
++    }
++    guard initialized == 1, EVP_CIPHER_CTX_set_padding(ctx, 0) == 1 else { return nil }
++    var out = [UInt8](repeating:0, count:data.count + 16)
++    var n:Int32 = 0, last:Int32 = 0
++    let ok = data.withUnsafeBytes { input in
++        EVP_CipherUpdate(ctx, &out, &n, input.bindMemory(to:UInt8.self).baseAddress, count)
++    }
++    guard ok == 1, n == count else { return nil }
++    let done = out.withUnsafeMutableBufferPointer { buf in
++        EVP_CipherFinal_ex(ctx, buf.baseAddress! + Int(n), &last)
++    }
++    guard done == 1, last == 0 else { return nil }
++    return Data(out.prefix(data.count))
++}
+--- /dev/null
++++ b/submodules/CryptoUtils/CSSL/module.modulemap
+@@ -0,0 +1 @@
++module CCryptoUtilsSSL [system] { header "shim.h" link "crypto" export * }
+\ No newline at end of file
+--- /dev/null
++++ b/submodules/CryptoUtils/CSSL/shim.h
+@@ -0,0 +1,2 @@
++#include <openssl/evp.h>
++#include <openssl/hmac.h>
+--- /dev/null
++++ b/submodules/CryptoUtils/LinuxTests/CryptoTests.swift
+@@ -0,0 +1,38 @@
++import XCTest
++import CryptoUtils
++private func hex(_ s:String) -> Data {
++    var bytes = Data()
++    var text = s[...]
++    while !text.isEmpty {
++        bytes.append(UInt8(text.prefix(2),radix:16)!)
++        text = text.dropFirst(2)
++    }
++    return bytes
++}
++final class CryptoTests: XCTestCase {
++    func testDigests() {
++        Data("abc".utf8).withUnsafeBytes { input in
++            let p = input.baseAddress!
++            XCTAssertEqual(CryptoMD5(p,3),hex("900150983cd24fb0d6963f7d28e17f72"))
++            XCTAssertEqual(CryptoSHA1(p,3),hex("a9993e364706816aba3e25717850c26c9cd0d89d"))
++            XCTAssertEqual(CryptoSHA256(p,3),hex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"))
++            XCTAssertEqual(CryptoSHA512(p,3),hex("ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"))
++            let m = IncrementalMD5()
++            m.update(Data("a".utf8))
++            m.update(p+1,count:2)
++            XCTAssertEqual(m.complete(),CryptoMD5(p,3))
++        }
++    }
++    func testCBC() {
++        let k = hex("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4")
++        let iv = hex("000102030405060708090a0b0c0d0e0f")
++        let plain = hex("6bc1bee22e409f96e93d7e117393172a")
++        let cipher = hex("f58c4c04d6e5f1ba779eabfb5f7bfbd6")
++        XCTAssertEqual(CryptoAES(true,k,iv,plain),cipher)
++        XCTAssertEqual(CryptoAES(false,k,iv,cipher),plain)
++        XCTAssertEqual(CryptoAES(true,k,iv,Data()),Data())
++        XCTAssertNil(CryptoAES(true,k,iv,plain.dropLast()))
++        XCTAssertNil(CryptoAES(false,k.dropLast(),iv,cipher))
++        XCTAssertNil(CryptoAES(false,k,iv.dropLast(),cipher))
++    }
++}
+--- a/submodules/EncryptionProvider/Package.swift
++++ b/submodules/EncryptionProvider/Package.swift
+@@ -1,32 +1,3 @@
+-// swift-tools-version:5.5
+-// The swift-tools-version declares the minimum version of Swift required to build this package.
+-
++// swift-tools-version:5.9
+ import PackageDescription
+-
+-let package = Package(
+-    name: "EncryptionProvider",
+-    platforms: [.macOS(.v10_13)],
+-    products: [
+-        // Products define the executables and libraries a package produces, and make them visible to other packages.
+-        .library(
+-            name: "EncryptionProvider",
+-            targets: ["EncryptionProvider"]),
+-    ],
+-    dependencies: [
+-        // Dependencies declare other packages that this package depends on.
+-        // .package(url: /* package url */, from: "1.0.0"),
+-    ],
+-    targets: [
+-        // Targets are the basic building blocks of a package. A target can define a module or a test suite.
+-        // Targets can depend on other targets in this package, and on products in packages this package depends on.
+-        .target(
+-            name: "EncryptionProvider",
+-            dependencies: [],
+-            path: ".",
+-            exclude: ["BUILD"],
+-            publicHeadersPath: "PublicHeaders",
+-            cSettings: [
+-                .headerSearchPath("PublicHeaders"),
+-            ]),
+-    ]
+-)
++let package = Package(name:"EncryptionProvider",products:[.library(name:"EncryptionProvider",targets:["EncryptionProvider"])],targets:[.target(name:"EncryptionProvider",path:"Linux")])
+--- /dev/null
++++ b/submodules/EncryptionProvider/Linux/Contracts.swift
+@@ -0,0 +1,40 @@
++import Foundation
++public protocol MTBignum: AnyObject {
++}
++public protocol MTRsaPublicKey: AnyObject {
++}
++public protocol MTBignumContext: AnyObject {
++    func create() -> MTBignum
++    func clone(_ other: MTBignum) -> MTBignum
++    func setConstantTime(_ other: MTBignum)
++    func assignWord(to bignum: MTBignum, value: UInt)
++    func assignHex(to bignum: MTBignum, value: String)
++    func assignBin(to bignum: MTBignum, value: Data)
++    func assignOne(to bignum: MTBignum)
++    func assignZero(to bignum: MTBignum)
++    func isOne(_ bignum: MTBignum) -> Bool
++    func isZero(_ bignum: MTBignum) -> Bool
++    func getBin(_ bignum: MTBignum) -> Data
++    func isPrime(_ bignum: MTBignum, numberOfChecks: Int32) -> Int32
++    func compare(_ a: MTBignum, with b: MTBignum) -> Int32
++    func modAdd(into result: MTBignum, a: MTBignum, b: MTBignum, mod: MTBignum) -> Bool
++    func modSub(into result: MTBignum, a: MTBignum, b: MTBignum, mod: MTBignum) -> Bool
++    func modMul(into result: MTBignum, a: MTBignum, b: MTBignum, mod: MTBignum) -> Bool
++    func modExp(into result: MTBignum, a: MTBignum, b: MTBignum, mod: MTBignum) -> Bool
++    func add(into result: MTBignum, a: MTBignum, b: MTBignum) -> Bool
++    func sub(into result: MTBignum, a: MTBignum, b: MTBignum) -> Bool
++    func mul(into result: MTBignum, a: MTBignum, b: MTBignum) -> Bool
++    func exp(into result: MTBignum, a: MTBignum, b: MTBignum) -> Bool
++    func modInverse(into result: MTBignum, a: MTBignum, mod: MTBignum) -> Bool
++    func modWord(_ a: MTBignum, mod: UInt) -> UInt
++    func rightShift1Bit(_ result: MTBignum, a: MTBignum) -> Bool
++    func rsaGetE(_ publicKey: MTRsaPublicKey) -> MTBignum
++    func rsaGetN(_ publicKey: MTRsaPublicKey) -> MTBignum
++}
++public protocol EncryptionProvider: AnyObject {
++    func createBignumContext() -> MTBignumContext
++    func rsaEncrypt(withPublicKey publicKey: String, data: Data) -> Data?
++    func rsaEncryptPKCS1OAEP(withPublicKey publicKey: String, data: Data) -> Data?
++    func parseRSAPublicKey(_ publicKey: String) -> MTRsaPublicKey
++    func macosRSAEncrypt(_ publicKey: String, data: Data) -> Data
++}
+--- a/submodules/Utils/DarwinDirStat/PublicHeaders/DarwinDirStat/DarwinDirStat.h
++++ b/submodules/Utils/DarwinDirStat/PublicHeaders/DarwinDirStat/DarwinDirStat.h
+@@ -1,7 +1,9 @@
+ #ifndef DarwinDirStat_h
+ #define DarwinDirStat_h
+ 
+-#import <Foundation/Foundation.h>
++#include <sys/types.h>
++#include <stdint.h>
++#include <stddef.h>
+ 
+ struct darwin_dirstat {
+     off_t total_size;
+--- a/submodules/Utils/DarwinDirStat/Sources/DarwinDirStat.m
++++ /dev/null
+@@ -1,2 +0,0 @@
+-#import <DarwinDirStat/DarwinDirStat.h>
+-
+--- /dev/null
++++ b/submodules/Utils/DarwinDirStat/Sources/DarwinDirStat.c
+@@ -0,0 +1,36 @@
++#include <DarwinDirStat/DarwinDirStat.h>
++#include <sys/stat.h>
++#include <fts.h>
++#include <errno.h>
++#include <stdlib.h>
++#include <string.h>
++int dirstat_np(const char *path, int flags, struct darwin_dirstat *ds, size_t size) {
++    if (!path || !ds || size != sizeof(*ds)) { errno = EINVAL; return -1; }
++    if (flags != 0) { errno = ENOTSUP; return -1; }
++    char *roots[] = {strdup(path), NULL};
++    if (!roots[0]) return -1;
++    FTS *tree = fts_open(roots, FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV, NULL);
++    if (!tree) { free(roots[0]); return -1; }
++    struct darwin_dirstat result = {0};
++    int error = 0;
++    for (;;) {
++        errno = 0;
++        FTSENT *e = fts_read(tree);
++        if (!e) { error = errno; break; }
++        if (e->fts_info == FTS_ERR || e->fts_info == FTS_NS || e->fts_info == FTS_DNR) {
++            error = e->fts_errno ? e->fts_errno : EIO; break;
++        }
++        if (e->fts_level == 0 || e->fts_info == FTS_DP) continue;
++        result.descendants++;
++        off_t bytes;
++        if (__builtin_mul_overflow(e->fts_statp->st_blocks,512,&bytes) ||
++            __builtin_add_overflow(result.total_size,bytes,&result.total_size)) {
++            error = EOVERFLOW; break;
++        }
++    }
++    if (fts_close(tree) && !error) error = errno;
++    free(roots[0]);
++    if (error) { errno = error; return -1; }
++    *ds = result;
++    return 0;
++}
+--- /dev/null
++++ b/submodules/MtProtoKit/Linux/TCP.swift
+@@ -0,0 +1,17 @@
++import Foundation
++public protocol MTTcpConnectionInterfaceDelegate: AnyObject {
++    func connectionInterfaceDidReadPartialData(ofLength: UInt, tag: Int)
++    func connectionInterfaceDidRead(_ data: Data, withTag: Int, networkType: Int32)
++    func connectionInterfaceDidConnect()
++    func connectionInterfaceDidDisconnectWithError(_ error: Error?)
++}
++public protocol MTTcpConnectionInterface: AnyObject {
++    func setGetLogPrefix(_ f: (() -> String)?)
++    func setUsageCalculationInfo(_ info: MTNetworkUsageCalculationInfo?)
++    func connect(toHost: String, onPort: UInt16, viaInterface: String?, withTimeout: TimeInterval, error: UnsafeMutablePointer<NSError?>?) -> Bool
++    func write(_ data: Data)
++    func readData(toLength: UInt, withTimeout: TimeInterval, tag: Int)
++    func disconnect()
++    func resetDelegate()
++    func isWebProxyCarrier() -> Bool
++}
+--- a/submodules/TelegramCore/Package.swift
++++ b/submodules/TelegramCore/Package.swift
+@@ -36,9 +36,10 @@
+     targets: [
+         // Targets are the basic building blocks of a package. A target can define a module or a test suite.
+         // Targets can depend on other targets in this package, and on products in packages this package depends on.
++        .systemLibrary(name:"zlib",path:"zlib"),
+         .target(
+             name: "TelegramCore",
+-            dependencies: [.product(name: "Postbox", package: "Postbox", condition: nil),
++            dependencies: ["zlib", .product(name: "Postbox", package: "Postbox", condition: nil),
+                             .product(name: "SwiftSignalKit", package: "SSignalKit", condition: nil),
+                             .product(name: "MtProtoKit", package: "MtProtoKit", condition: nil),
+                            .product(name: "WebProxyTransport", package: "WebProxyTransport", condition: nil),
+--- /dev/null
++++ b/submodules/TelegramCore/Sources/LinuxCoreFoundation.swift
+@@ -0,0 +1,3 @@
++#if os(Linux)
++@_exported import CoreFoundation
++#endif
+--- a/submodules/TelegramCore/Sources/Network/Network.swift
++++ b/submodules/TelegramCore/Sources/Network/Network.swift
+@@ -619,6 +619,7 @@
+                     useNetworkFramework = false
+                 }
+                 
++#if canImport(Network)
+                 if useNetworkFramework {
+                     if #available(iOS 12.0, macOS 14.0, *) {
+                         context.makeTcpConnectionInterface = { delegate, delegateQueue in
+@@ -626,6 +627,7 @@
+                         }
+                     }
+                 }
++#endif
+             }
+ 
+             let baseTcpConnectionInterfaceFactory = context.makeTcpConnectionInterface
+--- a/submodules/TelegramCore/Sources/Network/NetworkFrameworkTcpConnectionInterface.swift
++++ b/submodules/TelegramCore/Sources/Network/NetworkFrameworkTcpConnectionInterface.swift
+@@ -1,3 +1,4 @@
++#if canImport(Network)
+ import Foundation
+ import Network
+ 
+@@ -482,3 +483,4 @@
+         }
+     }
+ }
++#endif
+--- a/submodules/TelegramCore/Sources/WebpagePreview.swift
++++ b/submodules/TelegramCore/Sources/WebpagePreview.swift
+@@ -3,11 +3,15 @@
+ import SwiftSignalKit
+ internal import TelegramApi
+ import MtProtoKit
++#if canImport(LinkPresentation)
+ import LinkPresentation
++#endif
+ #if os(iOS)
+ import UIKit
+ #endif
++#if canImport(CoreServices)
+ import CoreServices
++#endif
+ 
+ public enum WebpagePreviewResult: Equatable {
+     public struct Result: Equatable {
+@@ -59,6 +63,7 @@
+                         "www.tiktok.com"
+                     ]
+                     if let host = url.host?.lowercased(), localHosts.contains(host) {
++#if canImport(LinkPresentation)
+                         return Signal { subscriber in
+                             subscriber.putNext(.progress(0.0))
+                             
+@@ -147,6 +152,9 @@
+                                 metadataProvider.cancel()
+                             }
+                         }
++#else
++                        return .single(.result(nil))
++#endif
+                     }
+                 }
+             }
+--- /dev/null
++++ b/submodules/TelegramCore/zlib/module.modulemap
+@@ -0,0 +1 @@
++module zlib [system] { header "shim.h" link "z" export * }
+--- /dev/null
++++ b/submodules/TelegramCore/zlib/shim.h
+@@ -0,0 +1 @@
++#include <zlib.h>

@@ -1,0 +1,23 @@
+set -eu
+cd /work/ios/submodules
+cat >TelegramCore/Sources/LinuxCoreFoundation.swift <<'SW'
+#if os(Linux)
+@_exported import CoreFoundation
+#endif
+SW
+sed -i 's/public let errorDescription: String$/public let errorDescription: String!/;s/\\(errorDescription)/\\(errorDescription ?? "")/' MtProtoKit/Linux/MTTypes.swift
+sed -i 's/targets:\["MtProtoKit"\])\],targets:/targets:["MtProtoKit"])],dependencies:[.package(path:"..\/CryptoUtils")],targets:/;s/dependencies:\["CZ"\]/dependencies:["CZ","CryptoUtils"]/' MtProtoKit/Package.swift
+cat >MtProtoKit/Linux/Digests.swift <<'SW'
+import Foundation
+import CryptoUtils
+private func digest(_ data: Data, _ hash: (UnsafeRawPointer,Int32) -> Data) -> Data {
+    data.withUnsafeBytes { bytes in
+        if let ptr = bytes.baseAddress { return hash(ptr, Int32(bytes.count)) }
+        var empty: UInt8 = 0
+        return hash(&empty,0)
+    }
+}
+public func MTSha1(_ data: Data) -> Data { digest(data,CryptoSHA1) }
+public func MTSha256(_ data: Data) -> Data { digest(data,CryptoSHA256) }
+SW
+touch TelegramCore/Package.swift

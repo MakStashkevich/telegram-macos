@@ -1,0 +1,156 @@
+--- a/submodules/Reachability/Package.swift
++++ b/submodules/Reachability/Package.swift
+@@ -3,6 +3,21 @@
+ 
+ import PackageDescription
+ 
++#if os(Linux)
++let targets: [Target] = [
++        .target(name: "CRoute", path: "CRoute"),
++        .target(name: "Reachability", dependencies: ["CRoute", .product(name: "SwiftSignalKit", package: "SSignalKit")], path: "Linux"),
++        .testTarget(name: "RouteTests", dependencies: ["Reachability", "CRoute"], path: "Tests"),
++]
++#else
++let targets: [Target] = [
++        .target(
++            name: "Reachability",
++            dependencies: [.product(name: "LegacyReachability", package: "LegacyReachability", condition: nil),
++                           .product(name: "SwiftSignalKit", package: "SSignalKit", condition: nil)],
++            path: "Sources"),
++]
++#endif
+ let package = Package(
+     name: "Reachability",
+     platforms: [.macOS(.v10_13)],
+@@ -18,13 +33,5 @@
+         .package(name: "LegacyReachability", path: "LegacyReachability"),
+         .package(name: "SSignalKit", path: "../SSignalKit"),
+     ],
+-    targets: [
+-        // Targets are the basic building blocks of a package. A target can define a module or a test suite.
+-        // Targets can depend on other targets in this package, and on products in packages this package depends on.
+-        .target(
+-            name: "Reachability",
+-            dependencies: [.product(name: "LegacyReachability", package: "LegacyReachability", condition: nil),
+-                           .product(name: "SwiftSignalKit", package: "SSignalKit", condition: nil)],
+-            path: "Sources"),
+-    ]
++    targets: targets
+ )
+--- /dev/null
++++ b/submodules/Reachability/CRoute/include/CRoute.h
+@@ -0,0 +1,2 @@
++int loom_route_monitor(void);
++int loom_has_route(void);
+--- /dev/null
++++ b/submodules/Reachability/CRoute/route.c
+@@ -0,0 +1,45 @@
++#include "CRoute.h"
++#include <arpa/inet.h>
++#include <linux/rtnetlink.h>
++#include <unistd.h>
++
++int loom_route_monitor(void) {
++    int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK, NETLINK_ROUTE);
++    if (fd < 0) return -1;
++    struct sockaddr_nl addr = {
++        .nl_family = AF_NETLINK,
++        .nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR |
++                     RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE
++    };
++    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) return fd;
++    close(fd);
++    return -1;
++}
++
++// UDP connect selects a route without transmitting a datagram.
++static int routed(int family, const char *ip) {
++    struct sockaddr_storage storage = {0};
++    socklen_t len;
++    if (family == AF_INET) {
++        struct sockaddr_in *v4 = (void *)&storage;
++        v4->sin_family = family;
++        v4->sin_port = htons(443);
++        inet_pton(family, ip, &v4->sin_addr);
++        len = sizeof(*v4);
++    } else {
++        struct sockaddr_in6 *v6 = (void *)&storage;
++        v6->sin6_family = family;
++        v6->sin6_port = htons(443);
++        inet_pton(family, ip, &v6->sin6_addr);
++        len = sizeof(*v6);
++    }
++    int fd = socket(family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
++    if (fd < 0) return 0;
++    int ok = connect(fd, (struct sockaddr *)&storage, len) == 0;
++    close(fd);
++    return ok;
++}
++
++int loom_has_route(void) {
++    return routed(AF_INET, "192.0.2.1") || routed(AF_INET6, "2001:db8::1");
++}
+--- /dev/null
++++ b/submodules/Reachability/Linux/Reachability.swift
+@@ -0,0 +1,37 @@
++import CRoute
++import Dispatch
++import Glibc
++import SwiftSignalKit
++
++public enum Reachability {
++    public enum NetworkType: Equatable {
++        case none, wifi, cellular
++    }
++
++    public static var networkType: Signal<NetworkType, NoError> {
++        Signal { subscriber in
++            let queue = DispatchQueue(label: "Reachability.routes")
++            let update = {
++                subscriber.putNext(loom_has_route() != 0 ? .wifi : .none)
++            }
++            let fd = loom_route_monitor()
++            guard fd >= 0 else {
++                let timer = DispatchSource.makeTimerSource(queue: queue)
++                timer.schedule(deadline: .now(), repeating: .seconds(10))
++                timer.setEventHandler(handler: update)
++                timer.resume()
++                return ActionDisposable { timer.cancel() }
++            }
++            let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
++            source.setEventHandler {
++                var buffer = [UInt8](repeating: 0, count: 8192)
++                while recv(fd, &buffer, buffer.count, 0) > 0 {}
++                update()
++            }
++            source.setCancelHandler { _ = close(fd) }
++            queue.async { update() }
++            source.resume()
++            return ActionDisposable { source.cancel() }
++        } |> distinctUntilChanged
++    }
++}
+--- /dev/null
++++ b/submodules/Reachability/Tests/RouteTests.swift
+@@ -0,0 +1,21 @@
++import XCTest
++import CRoute
++import Glibc
++import Reachability
++
++final class RouteTests: XCTestCase {
++    func testMonitor() {
++        let fd = loom_route_monitor()
++        XCTAssertGreaterThanOrEqual(fd, 0)
++        if fd >= 0 { _ = close(fd) }
++    }
++    func testInitialRoute() {
++        let ready = expectation(description: "route")
++        let d = Reachability.networkType.start(next: { type in
++            XCTAssertEqual(type, loom_has_route() == 0 ? .none : .wifi)
++            ready.fulfill()
++        })
++        wait(for: [ready], timeout: 2)
++        d.dispose()
++    }
++}

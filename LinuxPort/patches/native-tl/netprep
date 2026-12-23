@@ -1,0 +1,101 @@
+set -eu
+cd /work/ios/submodules
+cat >MtProtoKit/Linux/Logging.swift <<'SW'
+import Foundation
+private let lock = NSLock()
+private var active = true
+private var logSink: ((String)->Void)?
+private var shortSink: ((String)->Void)?
+public func MTLogSetEnabled(_ value: Bool) {
+    lock.lock()
+    active = value
+    lock.unlock()
+}
+public func MTLogSetLoggingFunction(_ sink: ((String)->Void)?) {
+    lock.lock()
+    logSink = sink
+    lock.unlock()
+}
+public func MTLogSetShortLoggingFunction(_ sink: ((String)->Void)?) {
+    lock.lock()
+    shortSink = sink
+    lock.unlock()
+}
+public func MTLogEnabled() -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return active && logSink != nil
+}
+private func emit(_ text: String, short: Bool) {
+    lock.lock()
+    let sink = active ? (short ? shortSink : logSink) : nil
+    lock.unlock()
+    sink?(text)
+}
+public func MTLog(_ text: String) { emit(text, short:false) }
+public func MTShortLog(_ text: String) { emit(text, short:true) }
+SW
+cd NetworkLogging
+mkdir -p Linux LinuxTests
+cat >Package.swift <<'SW'
+// swift-tools-version:5.9
+import PackageDescription
+let package = Package(name:"NetworkLogging",products:[.library(name:"NetworkLogging",targets:["NetworkLogging"])],dependencies:[.package(path:"../MtProtoKit")],targets:[
+.target(name:"NetworkLogging",dependencies:["MtProtoKit"],path:"Linux"),
+.testTarget(name:"BridgeTests",dependencies:["NetworkLogging","MtProtoKit"],path:"LinuxTests")])
+SW
+cat >Linux/Bridge.swift <<'SW'
+import Foundation
+import MtProtoKit
+public typealias TraceSink = (String?,String?) -> Void
+private let lock = NSLock()
+private var normal: TraceSink?
+private var short: TraceSink?
+public func setBridgingTraceFunction(_ f: TraceSink?) {
+    lock.lock()
+    normal = f
+    lock.unlock()
+}
+public func setBridgingShortTraceFunction(_ f: TraceSink?) {
+    lock.lock()
+    short = f
+    lock.unlock()
+}
+private func send(_ text:String, brief:Bool) {
+    lock.lock()
+    let f = brief ? short : normal
+    lock.unlock()
+    f?("MT", text)
+}
+private let installed: Void = {
+    MTLogSetLoggingFunction { send($0, brief:false) }
+    MTLogSetShortLoggingFunction { send($0, brief:true) }
+}()
+public func NetworkRegisterLoggingFunction() { _ = installed }
+public func NetworkSetLoggingEnabled(_ value:Bool) { MTLogSetEnabled(value) }
+SW
+cat >LinuxTests/BridgeTests.swift <<'SW'
+import XCTest
+import MtProtoKit
+import NetworkLogging
+final class BridgeTests:XCTestCase {
+    func testBridge() {
+        NetworkRegisterLoggingFunction()
+        var lines = [String]()
+        setBridgingTraceFunction { lines.append(($0 ?? "") + ($1 ?? "")) }
+        setBridgingShortTraceFunction { lines.append($1 ?? "") }
+        defer {
+            setBridgingTraceFunction(nil)
+            setBridgingShortTraceFunction(nil)
+            NetworkSetLoggingEnabled(true)
+        }
+        MTLog("first")
+        MTShortLog("second")
+        NetworkSetLoggingEnabled(false)
+        MTLog("disabled")
+        MTShortLog("disabled")
+        XCTAssertEqual(lines,["MTfirst","second"])
+    }
+}
+SW
+sed 's/TelegramApi/NetworkLogging/g;s/tlportable/netportable/g;s/tl-elf/net-elf/g' /log/tlbuild |bash -e

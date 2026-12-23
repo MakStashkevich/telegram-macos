@@ -1,5 +1,4 @@
 import Foundation
-import CoreGraphics
 
 public enum PlatformGlassAppearance {
     case automatic, forceLight, forceDark
@@ -11,15 +10,15 @@ public struct PlatformGlassStyle: Equatable {
     public let hasBorder: Bool
     public let tintAlpha: CGFloat
     public let forceAppearance: PlatformGlassAppearance?
-    public let customTint: CGColor?
+    public let customTint: PlatformColor?
     public let forceBlur: Bool
-    public let background: CGColor
+    public let background: PlatformColor
     public let dark: Bool
     public let darkBorder: Bool
 
     public init(cornerRadius: CGFloat, hasShadow: Bool, hasBorder: Bool, tintAlpha: CGFloat,
-                forceAppearance: PlatformGlassAppearance?, customTint: CGColor?, forceBlur: Bool,
-                background: CGColor, dark: Bool, darkBorder: Bool) {
+                forceAppearance: PlatformGlassAppearance?, customTint: PlatformColor?, forceBlur: Bool,
+                background: PlatformColor, dark: Bool, darkBorder: Bool) {
         self.cornerRadius = cornerRadius
         self.hasShadow = hasShadow
         self.hasBorder = hasBorder

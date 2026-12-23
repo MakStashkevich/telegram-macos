@@ -1,0 +1,8 @@
+set -eu
+cd /work/ios/third-party/mtproto-engine
+python3 /log/liveprep.py
+~/.cargo/bin/cargo +stable build --locked -p mtproto-core --example linux_dialogs -j 4
+t=target/debug/examples/linux_dialogs
+readelf -Wl "$t" > /log/live.elf
+if grep -E 'RWE|RW E' /log/live.elf;then exit 1;fi
+cp "$t" /build/live-dialogs

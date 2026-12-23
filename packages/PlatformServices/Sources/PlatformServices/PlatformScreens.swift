@@ -1,5 +1,4 @@
 import Foundation
-import CoreGraphics
 
 public struct PlatformEdgeInsets: Equatable {
     public var top: CGFloat
@@ -25,10 +24,10 @@ public struct PlatformScreen: Equatable {
     public let safeAreaInsets: PlatformEdgeInsets
     public let maximumFramesPerSecond: Int
     public let maximumPotentialExtendedDynamicRangeColorComponentValue: CGFloat
-    public let colorSpace: CGColorSpace?
+    public let colorSpace: PlatformColorSpace?
 
     public init(displayID: UInt32?, frame: CGRect, visibleFrame: CGRect, backingScaleFactor: CGFloat, safeAreaInsets: PlatformEdgeInsets = .zero,
-                maximumFramesPerSecond: Int = 60, maximumPotentialExtendedDynamicRangeColorComponentValue: CGFloat = 1, colorSpace: CGColorSpace? = nil) {
+                maximumFramesPerSecond: Int = 60, maximumPotentialExtendedDynamicRangeColorComponentValue: CGFloat = 1, colorSpace: PlatformColorSpace? = nil) {
         self.displayID = displayID
         self.frame = frame
         self.visibleFrame = visibleFrame

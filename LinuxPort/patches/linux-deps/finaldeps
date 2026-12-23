@@ -1,0 +1,5 @@
+set -eu
+for t in CryptoUtils WebProxyTransport MtProtoKit NetworkLogging; do
+ bash /log/testdep "$t" >"/log/final-$t" 2>&1 || { tail -8 "/log/final-$t"; exit 1; }
+ tail -1 "/log/final-$t"
+done

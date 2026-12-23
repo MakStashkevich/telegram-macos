@@ -1,0 +1,102 @@
+set -eu
+cd /work/ios/submodules/MtProtoKit
+mkdir -p Linux CZ LinuxTests
+cat >Package.swift <<'SW'
+// swift-tools-version:5.9
+import PackageDescription
+let package = Package(name:"MtProtoKit",products:[.library(name:"MtProtoKit",targets:["MtProtoKit"])],targets:[
+.systemLibrary(name:"CZ",path:"CZ"),
+.target(name:"MtProtoKit",dependencies:["CZ"],path:"Linux"),
+.testTarget(name:"PortableTests",dependencies:["MtProtoKit"],path:"LinuxTests")])
+SW
+echo 'module CZ [system] { header "shim.h" link "z" export * }' >CZ/module.modulemap
+echo '#include <zlib.h>' >CZ/shim.h
+cat >Linux/MTTypes.swift <<'SW'
+import Foundation
+import CZ
+
+public final class MTRpcError: NSObject {
+    public let errorCode: Int32
+    public let errorDescription: String
+    public init(errorCode: Int32, errorDescription: String) {
+        self.errorCode = errorCode
+        self.errorDescription = errorDescription
+    }
+    public override var description: String { "\(errorCode): \(errorDescription)" }
+}
+
+public final class MTNetworkUsageCalculationInfo {
+    public let filePath: String
+    public let incomingWWANKey, outgoingWWANKey, incomingOtherKey, outgoingOtherKey: Int32
+    public init(filePath: String, incomingWWANKey: Int32, outgoingWWANKey: Int32, incomingOtherKey: Int32, outgoingOtherKey: Int32) {
+        self.filePath = filePath
+        self.incomingWWANKey = incomingWWANKey
+        self.outgoingWWANKey = outgoingWWANKey
+        self.incomingOtherKey = incomingOtherKey
+        self.outgoingOtherKey = outgoingOtherKey
+    }
+}
+
+public let MTGzipDefaultMaxDecompressedLength = 32 * 1024 * 1024
+
+public enum MTGzip {
+    public static func compress(_ data: Data) -> Data? {
+        data.isEmpty ? data : run(data, encode: true, limit: Int.max)
+    }
+    public static func decompress(_ data: Data) -> Data? {
+        decompress(data, maxOutputLength: MTGzipDefaultMaxDecompressedLength)
+    }
+    public static func decompress(_ data: Data, maxOutputLength: Int) -> Data? {
+        run(data, encode: false, limit: maxOutputLength)
+    }
+    private static func run(_ data: Data, encode: Bool, limit: Int) -> Data? {
+        guard !data.isEmpty, let size = UInt32(exactly: data.count), limit >= 0 else { return nil }
+        var stream = z_stream()
+        let stride = Int32(MemoryLayout<z_stream>.size)
+        let status = encode
+            ? deflateInit2_(&stream,Z_BEST_COMPRESSION,Z_DEFLATED,31,8,Z_DEFAULT_STRATEGY,ZLIB_VERSION,stride)
+            : inflateInit2_(&stream,47,ZLIB_VERSION,stride)
+        guard status == Z_OK else { return nil }
+        defer {
+            if encode { deflateEnd(&stream) } else { inflateEnd(&stream) }
+        }
+        return data.withUnsafeBytes { input -> Data? in
+            stream.next_in = UnsafeMutablePointer(mutating: input.bindMemory(to: UInt8.self).baseAddress)
+            stream.avail_in = size
+            var result = Data()
+            var chunk = [UInt8](repeating: 0, count: 16384)
+            while true {
+                let code = chunk.withUnsafeMutableBufferPointer { buf -> Int32 in
+                    stream.next_out = buf.baseAddress
+                    stream.avail_out = UInt32(buf.count)
+                    return encode ? deflate(&stream,Z_FINISH) : inflate(&stream,Z_NO_FLUSH)
+                }
+                let n = chunk.count - Int(stream.avail_out)
+                guard n <= limit - result.count else { return nil }
+                result.append(contentsOf: chunk.prefix(n))
+                if code == Z_STREAM_END { return result }
+                guard code == Z_OK, n > 0 else { return nil }
+            }
+        }
+    }
+}
+SW
+cat >LinuxTests/Tests.swift <<'SW'
+import XCTest
+import MtProtoKit
+final class PortableTests: XCTestCase {
+    func testError() { XCTAssertEqual(MTRpcError(errorCode: 400,errorDescription: "INVALID").description,"400: INVALID") }
+    func testGzip() throws {
+        let d = Data(repeating: 21, count: 65536)
+        let compressed = try XCTUnwrap(MTGzip.compress(d))
+        XCTAssertEqual(MTGzip.decompress(compressed,maxOutputLength:d.count),d)
+        XCTAssertNil(MTGzip.decompress(compressed,maxOutputLength:d.count-1))
+        XCTAssertNil(MTGzip.decompress(compressed.dropLast()))
+        XCTAssertNil(MTGzip.decompress(Data()))
+    }
+    func testZlib() {
+        XCTAssertEqual(MTGzip.decompress(Data([120,156,203,72,205,201,201,7,0,6,44,2,21])),Data("hello".utf8))
+    }
+}
+SW
+sed 's/TelegramApi/MtProtoKit/g;s/tlportable/mtportable/g;s/tl-elf/mt-elf/g' /log/tlbuild |bash -e

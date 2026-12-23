@@ -1,0 +1,8 @@
+set -eu
+cd /work/ios/submodules/TelegramApi
+export CC=/usr/bin/clang-17
+swift build --build-tests -j 4 -Xswiftc -use-ld=lld --scratch-path /build/tlportable
+t=$(realpath /build/tlportable/debug/*.xctest)
+readelf -Wl "$t" > /log/tl-elf
+if grep -E 'RWE|RW E' /log/tl-elf;then exit 1;fi
+"$t"

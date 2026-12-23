@@ -1,0 +1,28 @@
+--- a/submodules/MediaPreuploadRegistry/Package.swift
++++ b/submodules/MediaPreuploadRegistry/Package.swift
+@@ -18,6 +18,7 @@
+                 .product(name: "SwiftSignalKit", package: "SSignalKit")
+             ],
+             path: "Sources"
+-        )
++        ),
++        .testTarget(name: "MediaPreuploadRegistryTests", dependencies: ["MediaPreuploadRegistry", .product(name: "SwiftSignalKit", package: "SSignalKit")], path: "Tests")
+     ]
+ )
+--- a/submodules/MediaPreuploadRegistry/Sources/PreuploadScheduler.swift
++++ b/submodules/MediaPreuploadRegistry/Sources/PreuploadScheduler.swift
+@@ -1,4 +1,5 @@
+ import Foundation
++import CoreFoundation
+ import SwiftSignalKit
+ 
+ /// Time and delayed execution, injected so the registry's grace and backoff windows are
+--- a/submodules/Emoji/Sources/EmojiUtils.swift
++++ b/submodules/Emoji/Sources/EmojiUtils.swift
+@@ -1,6 +1,4 @@
+ import Foundation
+-import CoreText
+-import AVFoundation
+ 
+ public extension Character {
+     var isSimpleEmoji: Bool {

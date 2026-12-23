@@ -1,0 +1,25 @@
+set -eu
+cd /work/ios/submodules/Utils/DarwinDirStat
+p=$(mktemp -d)
+mkdir "$p/data"
+echo test >"$p/data/file"
+ln -s /usr "$p/data/link"
+cat >"$p/check.c" <<'C'
+#include <DarwinDirStat/DarwinDirStat.h>
+#include <assert.h>
+#include <stdio.h>
+int main(int argc, char **argv) {
+    struct darwin_dirstat s;
+    assert(dirstat_np(argv[1],1,&s,sizeof s)==-1);
+    assert(dirstat_np(argv[1],0,&s,sizeof s)==0);
+    assert(s.descendants==2 && s.total_size>0);
+    assert(dirstat_np(argv[2],0,&s,sizeof s)==-1);
+    printf("dir tests OK\n");
+}
+C
+clang-17 -fuse-ld=lld -I PublicHeaders Sources/DarwinDirStat.c "$p/check.c" -o "$p/check"
+readelf -Wl "$p/check" > /log/dirstat.elf
+if grep -E 'RWE|RW E' /log/dirstat.elf;then exit 1;fi
+"$p/check" "$p/data" "$p/missing"
+rm "$p/data/link" "$p/data/file" "$p/check.c" "$p/check"
+rmdir "$p/data" "$p"

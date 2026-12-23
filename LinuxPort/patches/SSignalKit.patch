@@ -1,0 +1,1095 @@
+diff --git a/submodules/SSignalKit/Package.swift b/submodules/SSignalKit/Package.swift
+index 5003a23..5c5df27 100644
+--- a/submodules/SSignalKit/Package.swift
++++ b/submodules/SSignalKit/Package.swift
+@@ -23,5 +23,6 @@ let package = Package(
+             name: "SwiftSignalKit",
+             dependencies: [],
+             path: "SwiftSignalKit2/Source"),
++        .testTarget(name: "SwiftSignalKitTests", dependencies: ["SwiftSignalKit"]),
+     ]
+ )
+diff --git a/submodules/SSignalKit/SwiftSignalKit2/Source/Disposable.swift b/submodules/SSignalKit/SwiftSignalKit2/Source/Disposable.swift
+index 6762009..06c98f8 100644
+--- a/submodules/SSignalKit/SwiftSignalKit2/Source/Disposable.swift
++++ b/submodules/SSignalKit/SwiftSignalKit2/Source/Disposable.swift
+@@ -8,7 +8,7 @@ public final class StrictDisposable: Disposable {
+     private let disposable: Disposable
+     private let file: String
+     private let line: Int
+-    private var lock = os_unfair_lock()
++    private var lock = SignalMutex()
+     private var isDisposed = false
+ 
+     public init(_ disposable: Disposable, file: String, line: Int) {
+@@ -26,9 +26,9 @@ public final class StrictDisposable: Disposable {
+     }
+ 
+     public func dispose() {
+-        os_unfair_lock_lock(&self.lock)
++        self.lock.lock()
+         self.isDisposed = true
+-        os_unfair_lock_unlock(&self.lock)
++        self.lock.unlock()
+         self.disposable.dispose()
+     }
+ }
+@@ -47,7 +47,7 @@ final class _EmptyDisposable: Disposable {
+ public let EmptyDisposable: Disposable = _EmptyDisposable()
+ 
+ public final class ActionDisposable : Disposable {
+-    private var lock = os_unfair_lock()
++    private var lock = SignalMutex()
+ 
+     private var action: (() -> Void)?
+ 
+@@ -58,17 +58,17 @@ public final class ActionDisposable : Disposable {
+     public func dispose() {
+         let disposeAction: (() -> Void)?
+ 
+-        os_unfair_lock_lock(&self.lock)
++        self.lock.lock()
+         disposeAction = self.action
+         self.action = nil
+-        os_unfair_lock_unlock(&self.lock)
++        self.lock.unlock()
+ 
+         disposeAction?()
+     }
+ }
+ 
+ public final class MetaDisposable : Disposable {
+-    private var lock = os_unfair_lock()
++    private var lock = SignalMutex()
+     private var disposed = false
+     private var disposable: Disposable! = nil
+ 
+@@ -79,7 +79,7 @@ public final class MetaDisposable : Disposable {
+         var previousDisposable: Disposable! = nil
+         var disposeImmediately = false
+ 
+-        os_unfair_lock_lock(&self.lock)
++        self.lock.lock()
+         disposeImmediately = self.disposed
+         if !disposeImmediately {
+             previousDisposable = self.disposable
+@@ -89,7 +89,7 @@ public final class MetaDisposable : Disposable {
+                 self.disposable = nil
+             }
+         }
+-        os_unfair_lock_unlock(&self.lock)
++        self.lock.unlock()
+ 
+         if previousDisposable != nil {
+             previousDisposable.dispose()
+@@ -106,13 +106,13 @@ public final class MetaDisposable : Disposable {
+     {
+         var disposable: Disposable! = nil
+ 
+-        os_unfair_lock_lock(&self.lock)
++        self.lock.lock()
+         if !self.disposed {
+             self.disposed = true
+             disposable = self.disposable
+             self.disposable = nil
+         }
+-        os_unfair_lock_unlock(&self.lock)
++        self.lock.unlock()
+ 
+         if disposable != nil {
+             disposable.dispose()
+@@ -121,7 +121,7 @@ public final class MetaDisposable : Disposable {
+ }
+ 
+ public final class DisposableSet : Disposable {
+-    private var lock = os_unfair_lock()
++    private var lock = SignalMutex()
+     private var disposed = false
+     private var disposables: [Disposable] = []
+ 
+@@ -131,13 +131,13 @@ public final class DisposableSet : Disposable {
+     public func add(_ disposable: Disposable) {
+         var disposeImmediately = false
+ 
+-        os_unfair_lock_lock(&self.lock)
++        self.lock.lock()
+         if self.disposed {
+             disposeImmediately = true
+         } else {
+             self.disposables.append(disposable)
+         }
+-        os_unfair_lock_unlock(&self.lock)
++        self.lock.unlock()
+ 
+         if disposeImmediately {
+             disposable.dispose()
+@@ -146,11 +146,11 @@ public final class DisposableSet : Disposable {
+ 
+     public func remove(_ disposable: Disposable) {
+         var removedDisposable: Disposable?
+-        os_unfair_lock_lock(&self.lock)
++        self.lock.lock()
+         if let index = self.disposables.firstIndex(where: { $0 === disposable }) {
+             removedDisposable = self.disposables.remove(at: index)
+         }
+-        os_unfair_lock_unlock(&self.lock)
++        self.lock.unlock()
+ 
+         if let removedDisposableValue = removedDisposable {
+             withExtendedLifetime(removedDisposableValue, {})
+@@ -160,11 +160,11 @@ public final class DisposableSet : Disposable {
+ 
+     public func removeLast() {
+         var removedDisposable: Disposable?
+-        os_unfair_lock_lock(&self.lock)
++        self.lock.lock()
+         if !self.disposables.isEmpty {
+             removedDisposable = self.disposables.removeLast()
+         }
+-        os_unfair_lock_unlock(&self.lock)
++        self.lock.unlock()
+ 
+         if let removedDisposableValue = removedDisposable {
+             withExtendedLifetime(removedDisposableValue, {})
+@@ -174,13 +174,13 @@ public final class DisposableSet : Disposable {
+ 
+     public func dispose() {
+         var disposables: [Disposable] = []
+-        os_unfair_lock_lock(&self.lock)
++        self.lock.lock()
+         if !self.disposed {
+             self.disposed = true
+             disposables = self.disposables
+             self.disposables = []
+         }
+-        os_unfair_lock_unlock(&self.lock)
++        self.lock.unlock()
+ 
+         if disposables.count != 0 {
+             for disposable in disposables {
+diff --git a/submodules/SSignalKit/SwiftSignalKit2/Source/Lock.swift b/submodules/SSignalKit/SwiftSignalKit2/Source/Lock.swift
+index 479878f..7d4e61b 100644
+--- a/submodules/SSignalKit/SwiftSignalKit2/Source/Lock.swift
++++ b/submodules/SSignalKit/SwiftSignalKit2/Source/Lock.swift
+@@ -32,3 +32,19 @@ public final class Lock {
+         }
+     }
+ }
++
++#if os(Linux)
++typealias SignalMutex = NSLock
++#else
++struct SignalMutex {
++    private var raw = os_unfair_lock()
++
++    @inline(__always) mutating func lock() {
++        os_unfair_lock_lock(&raw)
++    }
++
++    @inline(__always) mutating func unlock() {
++        os_unfair_lock_unlock(&raw)
++    }
++}
++#endif
+diff --git a/submodules/SSignalKit/SwiftSignalKit2/Source/Promise.swift b/submodules/SSignalKit/SwiftSignalKit2/Source/Promise.swift
+index 5082a92..a8b7969 100644
+--- a/submodules/SSignalKit/SwiftSignalKit2/Source/Promise.swift
++++ b/submodules/SSignalKit/SwiftSignalKit2/Source/Promise.swift
+@@ -3,7 +3,7 @@ import Foundation
+ public final class Promise<T> {
+     private var initializeOnFirstAccess: Signal<T, NoError>?
+     private var value: T?
+-    private var lock = os_unfair_lock()
++    private var lock = SignalMutex()
+     private let disposable = MetaDisposable()
+     private let subscribers = Bag<(T) -> Void>()
+     
+@@ -26,21 +26,21 @@ public final class Promise<T> {
+     }
+     
+     public func set(_ signal: Signal<T, NoError>) {
+-        os_unfair_lock_lock(&self.lock)
++        self.lock.lock()
+         var previousValue = self.value
+         self.value = nil
+-        os_unfair_lock_unlock(&self.lock)
++        self.lock.unlock()
+         if previousValue != nil {
+             previousValue = nil
+         }
+ 
+         self.disposable.set(signal.start(next: { [weak self] next in
+             if let strongSelf = self {
+-                os_unfair_lock_lock(&strongSelf.lock)
++                strongSelf.lock.lock()
+                 var previousValue = strongSelf.value
+                 strongSelf.value = next
+                 let subscribers = strongSelf.subscribers.copyItems()
+-                os_unfair_lock_unlock(&strongSelf.lock)
++                strongSelf.lock.unlock()
+                 if previousValue != nil {
+                     previousValue = nil
+                 }
+@@ -54,7 +54,7 @@ public final class Promise<T> {
+ 
+     public func get() -> Signal<T, NoError> {
+         return Signal { subscriber in
+-            os_unfair_lock_lock(&self.lock)
++            self.lock.lock()
+             var initializeOnFirstAccessNow: Signal<T, NoError>?
+             if let initializeOnFirstAccess = self.initializeOnFirstAccess {
+                 initializeOnFirstAccessNow = initializeOnFirstAccess
+@@ -64,7 +64,7 @@ public final class Promise<T> {
+             let index = self.subscribers.add({ next in
+                 subscriber.putNext(next)
+             })
+-            os_unfair_lock_unlock(&self.lock)
++            self.lock.unlock()
+ 
+             if let currentValue = currentValue {
+                 subscriber.putNext(currentValue)
+@@ -75,10 +75,10 @@ public final class Promise<T> {
+             }
+ 
+             return ActionDisposable {
+-                os_unfair_lock_lock(&self.lock)
++                self.lock.lock()
+                 let item = self.subscribers.get(index)
+                 self.subscribers.remove(index)
+-                os_unfair_lock_unlock(&self.lock)
++                self.lock.unlock()
+                 withExtendedLifetime(item, {})
+             }
+         }
+diff --git a/submodules/SSignalKit/SwiftSignalKit2/Source/Queue.swift b/submodules/SSignalKit/SwiftSignalKit2/Source/Queue.swift
+index 62342fe..3f3d309 100644
+--- a/submodules/SSignalKit/SwiftSignalKit2/Source/Queue.swift
++++ b/submodules/SSignalKit/SwiftSignalKit2/Source/Queue.swift
+@@ -37,6 +37,11 @@ public final class Queue {
+     fileprivate init(queue: DispatchQueue, specialIsMainQueue: Bool) {
+         self.nativeQueue = queue
+         self.specialIsMainQueue = specialIsMainQueue
++        #if os(Linux)
++        if specialIsMainQueue {
++            queue.setSpecific(key: QueueSpecificKey, value: self.specific)
++        }
++        #endif
+     }
+     
+     public init(name: String? = nil, qos: DispatchQoS = .default) {
+@@ -49,7 +54,7 @@ public final class Queue {
+     
+     public func isCurrent() -> Bool {
+         if self.specialIsMainQueue {
+-            if pthread_main_np() != 0 {
++            if Thread.isMainThread {
+                 return true
+             }
+             return DispatchQueue.getSpecific(key: QueueSpecificKey) === self.specific
+diff --git a/submodules/SSignalKit/SwiftSignalKit2/Source/Signal_Combine.swift b/submodules/SSignalKit/SwiftSignalKit2/Source/Signal_Combine.swift
+index 45122d7..11f9415 100644
+--- a/submodules/SSignalKit/SwiftSignalKit2/Source/Signal_Combine.swift
++++ b/submodules/SSignalKit/SwiftSignalKit2/Source/Signal_Combine.swift
+@@ -1,7 +1,7 @@
+ import Foundation
+ 
+ private final class CombineLatestState<E, R> {
+-    private var lock = os_unfair_lock()
++    private var lock = SignalMutex()
+     private let count: Int
+     private var values: [Any?]
+     private var filledCount: Int
+@@ -32,7 +32,7 @@ private final class CombineLatestState<E, R> {
+     
+     func putNext(_ index: Int, _ value: Any) {
+         var snapshot: [Any]?
+-        os_unfair_lock_lock(&self.lock)
++        self.lock.lock()
+         var previous: Any? = self.values[index]
+         if previous == nil {
+             self.filledCount += 1
+@@ -46,7 +46,7 @@ private final class CombineLatestState<E, R> {
+             }
+             snapshot = result
+         }
+-        os_unfair_lock_unlock(&self.lock)
++        self.lock.unlock()
+         
+         if previous != nil {
+             previous = nil
+@@ -59,12 +59,12 @@ private final class CombineLatestState<E, R> {
+     
+     func putError(_ error: E) {
+         var emitError = false
+-        os_unfair_lock_lock(&self.lock)
++        self.lock.lock()
+         if !self.error {
+             self.error = true
+             emitError = true
+         }
+-        os_unfair_lock_unlock(&self.lock)
++        self.lock.unlock()
+         
+         if emitError {
+             self.subscriber.putError(error)
+@@ -73,13 +73,13 @@ private final class CombineLatestState<E, R> {
+     
+     func putCompletion(_ index: Int) {
+         var emitCompleted = false
+-        os_unfair_lock_lock(&self.lock)
++        self.lock.lock()
+         if !self.completed[index] {
+             self.completed[index] = true
+             self.completedCount += 1
+             emitCompleted = self.completedCount == self.count
+         }
+-        os_unfair_lock_unlock(&self.lock)
++        self.lock.unlock()
+         
+         if emitCompleted {
+             self.subscriber.putCompletion()
+@@ -148,7 +148,7 @@ private func signalPassthrough<T, E>(_ signal: Signal<T, E>) -> Signal<T, E> {
+ }
+ 
+ private final class CombineLatestArrayState<T, E> {
+-    private var lock = os_unfair_lock()
++    private var lock = SignalMutex()
+     private let count: Int
+     private var values: [T?]
+     private var filledCount = 0
+@@ -166,7 +166,7 @@ private final class CombineLatestArrayState<T, E> {
+     
+     func putNext(_ index: Int, _ value: T) {
+         var snapshot: [T]?
+-        os_unfair_lock_lock(&self.lock)
++        self.lock.lock()
+         var previous: T? = self.values[index]
+         if previous == nil {
+             self.filledCount += 1
+@@ -180,7 +180,7 @@ private final class CombineLatestArrayState<T, E> {
+             }
+             snapshot = result
+         }
+-        os_unfair_lock_unlock(&self.lock)
++        self.lock.unlock()
+         
+         if previous != nil {
+             previous = nil
+@@ -193,12 +193,12 @@ private final class CombineLatestArrayState<T, E> {
+     
+     func putError(_ error: E) {
+         var emitError = false
+-        os_unfair_lock_lock(&self.lock)
++        self.lock.lock()
+         if !self.error {
+             self.error = true
+             emitError = true
+         }
+-        os_unfair_lock_unlock(&self.lock)
++        self.lock.unlock()
+         
+         if emitError {
+             self.subscriber.putError(error)
+@@ -207,13 +207,13 @@ private final class CombineLatestArrayState<T, E> {
+     
+     func putCompletion(_ index: Int) {
+         var emitCompleted = false
+-        os_unfair_lock_lock(&self.lock)
++        self.lock.lock()
+         if !self.completed[index] {
+             self.completed[index] = true
+             self.completedCount += 1
+             emitCompleted = self.completedCount == self.count
+         }
+-        os_unfair_lock_unlock(&self.lock)
++        self.lock.unlock()
+         
+         if emitCompleted {
+             self.subscriber.putCompletion()
+diff --git a/submodules/SSignalKit/SwiftSignalKit2/Source/Signal_Loop.swift b/submodules/SSignalKit/SwiftSignalKit2/Source/Signal_Loop.swift
+index c26e092..5df364c 100644
+--- a/submodules/SSignalKit/SwiftSignalKit2/Source/Signal_Loop.swift
++++ b/submodules/SSignalKit/SwiftSignalKit2/Source/Signal_Loop.swift
+@@ -6,21 +6,21 @@ public enum SignalFeedbackLoopState<T> {
+ }
+ 
+ private final class FeedbackLoopContinuation {
+-    private var lock = os_unfair_lock()
++    private var lock = SignalMutex()
+     private var action: (() -> Void)?
+     
+     func set(_ action: (() -> Void)?) {
+-        os_unfair_lock_lock(&self.lock)
++        self.lock.lock()
+         let previous = self.action
+         self.action = action
+-        os_unfair_lock_unlock(&self.lock)
++        self.lock.unlock()
+         withExtendedLifetime(previous, {})
+     }
+     
+     func get() -> (() -> Void)? {
+-        os_unfair_lock_lock(&self.lock)
++        self.lock.lock()
+         let action = self.action
+-        os_unfair_lock_unlock(&self.lock)
++        self.lock.unlock()
+         return action
+     }
+ }
+diff --git a/submodules/SSignalKit/SwiftSignalKit2/Source/Signal_Meta.swift b/submodules/SSignalKit/SwiftSignalKit2/Source/Signal_Meta.swift
+index 546d27b..765a9c5 100644
+--- a/submodules/SSignalKit/SwiftSignalKit2/Source/Signal_Meta.swift
++++ b/submodules/SSignalKit/SwiftSignalKit2/Source/Signal_Meta.swift
+@@ -1,30 +1,30 @@
+ import Foundation
+ 
+ final class SignalQueueFlag {
+-    private var lock = os_unfair_lock()
++    private var lock = SignalMutex()
+     private var _value = false
+     
+     init() {
+     }
+     
+     func swapToTrue() -> Bool {
+-        os_unfair_lock_lock(&self.lock)
++        self.lock.lock()
+         let previous = self._value
+         self._value = true
+-        os_unfair_lock_unlock(&self.lock)
++        self.lock.unlock()
+         return previous
+     }
+     
+     var value: Bool {
+-        os_unfair_lock_lock(&self.lock)
++        self.lock.lock()
+         let value = self._value
+-        os_unfair_lock_unlock(&self.lock)
++        self.lock.unlock()
+         return value
+     }
+ }
+ 
+ private final class SignalQueueState<T, E>: Disposable {
+-    private var lock = os_unfair_lock()
++    private var lock = SignalMutex()
+     private var executingSignal = false
+     private var terminated = false
+     private var disposed = false
+@@ -50,9 +50,9 @@ private final class SignalQueueState<T, E>: Disposable {
+     func enqueueSignal(_ signal: Signal<T, E>) {
+         var startSignal = false
+         var droppedSignals: [Signal<T, E>]?
+-        os_unfair_lock_lock(&self.lock)
++        self.lock.lock()
+         if self.disposed {
+-            os_unfair_lock_unlock(&self.lock)
++            self.lock.unlock()
+             return
+         }
+         if self.queueMode && self.executingSignal {
+@@ -65,7 +65,7 @@ private final class SignalQueueState<T, E>: Disposable {
+             self.executingSignal = true
+             startSignal = true
+         }
+-        os_unfair_lock_unlock(&self.lock)
++        self.lock.unlock()
+         
+         if droppedSignals != nil {
+             droppedSignals = nil
+@@ -91,9 +91,9 @@ private final class SignalQueueState<T, E>: Disposable {
+             var nextSignal: Signal<T, E>! = nil
+             
+             var terminated = false
+-            os_unfair_lock_lock(&self.lock)
++            self.lock.lock()
+             if self.disposed {
+-                os_unfair_lock_unlock(&self.lock)
++                self.lock.unlock()
+                 return
+             }
+             self.executingSignal = false
+@@ -107,7 +107,7 @@ private final class SignalQueueState<T, E>: Disposable {
+             } else {
+                 terminated = self.terminated
+             }
+-            os_unfair_lock_unlock(&self.lock)
++            self.lock.unlock()
+             
+             if terminated {
+                 self.subscriber.putCompletion()
+@@ -133,14 +133,14 @@ private final class SignalQueueState<T, E>: Disposable {
+     
+     func beginCompletion() {
+         var executingSignal = false
+-        os_unfair_lock_lock(&self.lock)
++        self.lock.lock()
+         if self.disposed {
+-            os_unfair_lock_unlock(&self.lock)
++            self.lock.unlock()
+             return
+         }
+         executingSignal = self.executingSignal
+         self.terminated = true
+-        os_unfair_lock_unlock(&self.lock)
++        self.lock.unlock()
+         
+         if !executingSignal {
+             self.subscriber.putCompletion()
+@@ -148,11 +148,11 @@ private final class SignalQueueState<T, E>: Disposable {
+     }
+     
+     func dispose() {
+-        os_unfair_lock_lock(&self.lock)
++        self.lock.lock()
+         self.disposed = true
+         let queuedSignals = self.queuedSignals
+         self.queuedSignals.removeAll()
+-        os_unfair_lock_unlock(&self.lock)
++        self.lock.unlock()
+         withExtendedLifetime(queuedSignals) {
+             self.currentDisposable.dispose()
+             self.disposable.dispose()
+@@ -292,11 +292,11 @@ public func debug_measureTimeToFirstEvent<T, E>(label: String) -> (Signal<T, E>)
+         if "".isEmpty {
+             var isFirst = true
+             return Signal { subscriber in
+-                let startTimestamp = CFAbsoluteTimeGetCurrent()
++                let startTimestamp = Date.timeIntervalSinceReferenceDate
+                 return signal.start(next: { value in
+                     if isFirst {
+                         isFirst = false
+-                        let deltaTime = (CFAbsoluteTimeGetCurrent() - startTimestamp) * 1000.0
++                        let deltaTime = (Date.timeIntervalSinceReferenceDate - startTimestamp) * 1000.0
+                         print("measureTimeToFirstEvent(\(label): \(deltaTime) ms")
+                     }
+                     subscriber.putNext(value)
+diff --git a/submodules/SSignalKit/SwiftSignalKit2/Source/Signal_Reduce.swift b/submodules/SSignalKit/SwiftSignalKit2/Source/Signal_Reduce.swift
+index 0bff36a..704379e 100644
+--- a/submodules/SSignalKit/SwiftSignalKit2/Source/Signal_Reduce.swift
++++ b/submodules/SSignalKit/SwiftSignalKit2/Source/Signal_Reduce.swift
+@@ -43,7 +43,7 @@ public enum Passthrough<T> {
+ }
+ 
+ private final class ReduceQueueState<T, E> : Disposable {
+-    var lock = os_unfair_lock()
++    var lock = SignalMutex()
+     var executingSignal = false
+     var terminated = false
+     
+@@ -68,7 +68,7 @@ private final class ReduceQueueState<T, E> : Disposable {
+     func enqueueNext(_ next: T) {
+         var startSignal = false
+         var currentValue: T
+-        os_unfair_lock_lock(&self.lock)
++        self.lock.lock()
+         currentValue = self.value
+         if self.executingSignal {
+             self.queuedValues.append(next)
+@@ -76,7 +76,7 @@ private final class ReduceQueueState<T, E> : Disposable {
+             self.executingSignal = true
+             startSignal = true
+         }
+-        os_unfair_lock_unlock(&self.lock)
++        self.lock.unlock()
+         
+         if startSignal {
+             let disposable = generator(currentValue, next).start(next: { next in
+@@ -97,9 +97,9 @@ private final class ReduceQueueState<T, E> : Disposable {
+     }
+     
+     func updateValue(_ value: T) {
+-        os_unfair_lock_lock(&self.lock)
++        self.lock.lock()
+         self.value = value
+-        os_unfair_lock_unlock(&self.lock)
++        self.lock.unlock()
+     }
+     
+     func headCompleted() {
+@@ -110,7 +110,7 @@ private final class ReduceQueueState<T, E> : Disposable {
+             
+             var terminated = false
+             var currentValue: T!
+-            os_unfair_lock_lock(&self.lock)
++            self.lock.lock()
+             self.executingSignal = false
+             if self.queuedValues.count != 0 {
+                 nextSignal = self.generator(self.value, self.queuedValues[0])
+@@ -120,7 +120,7 @@ private final class ReduceQueueState<T, E> : Disposable {
+                 currentValue = self.value
+                 terminated = self.terminated
+             }
+-            os_unfair_lock_unlock(&self.lock)
++            self.lock.unlock()
+             
+             if terminated {
+                 self.subscriber.putNext(currentValue)
+@@ -154,11 +154,11 @@ private final class ReduceQueueState<T, E> : Disposable {
+     func beginCompletion() {
+         var executingSignal = false
+         let currentValue: T
+-        os_unfair_lock_lock(&self.lock)
++        self.lock.lock()
+         executingSignal = self.executingSignal
+         self.terminated = true
+         currentValue = self.value
+-        os_unfair_lock_unlock(&self.lock)
++        self.lock.unlock()
+         
+         if !executingSignal {
+             self.subscriber.putNext(currentValue)
+diff --git a/submodules/SSignalKit/SwiftSignalKit2/Source/Signal_Timing.swift b/submodules/SSignalKit/SwiftSignalKit2/Source/Signal_Timing.swift
+index cd13dde..9a5e845 100644
+--- a/submodules/SSignalKit/SwiftSignalKit2/Source/Signal_Timing.swift
++++ b/submodules/SSignalKit/SwiftSignalKit2/Source/Signal_Timing.swift
+@@ -39,10 +39,10 @@ public func suspendAwareDelay<T, E>(_ timeout: Double, granularity: Double = 4.0
+             let runDisposable = MetaDisposable()
+             
+             queue.async {
+-                let beginTimestamp = CFAbsoluteTimeGetCurrent()
++                let beginTimestamp = Date.timeIntervalSinceReferenceDate
+                 
+                 let startFinalTimer: () -> Void = {
+-                    let finalTimeout = beginTimestamp + timeout - CFAbsoluteTimeGetCurrent()
++                    let finalTimeout = beginTimestamp + timeout - Date.timeIntervalSinceReferenceDate
+                     let timer = Timer(timeout: max(0.0, finalTimeout), repeat: false, completion: {
+                         runDisposable.set(signal.start(next: { next in
+                             subscriber.putNext(next)
+@@ -74,7 +74,7 @@ public func suspendAwareDelay<T, E>(_ timeout: Double, granularity: Double = 4.0
+                             subscriber.putCompletion()
+                         }))
+                     })
+-                    let remaining = max(0.0, beginTimestamp + timeout - CFAbsoluteTimeGetCurrent())
++                    let remaining = max(0.0, beginTimestamp + timeout - Date.timeIntervalSinceReferenceDate)
+                     timer.schedule(wallDeadline: .now() + remaining, leeway: .nanoseconds(Int(granularity * 1_000_000_000.0)))
+ 
+                     timerDisposable.set(ActionDisposable {
+diff --git a/submodules/SSignalKit/SwiftSignalKit2/Source/Subscriber.swift b/submodules/SSignalKit/SwiftSignalKit2/Source/Subscriber.swift
+index 4711156..4473d70 100644
+--- a/submodules/SSignalKit/SwiftSignalKit2/Source/Subscriber.swift
++++ b/submodules/SSignalKit/SwiftSignalKit2/Source/Subscriber.swift
+@@ -27,7 +27,7 @@ struct SubscriberResources<T, E> {
+ }
+ 
+ final class SubscriberCore<T, E>: Disposable, CustomStringConvertible {
+-    private var lock = os_unfair_lock()
++    private var lock = SignalMutex()
+ 
+     private var next: ((T) -> Void)!
+     private var error: ((E) -> Void)!
+@@ -51,22 +51,22 @@ final class SubscriberCore<T, E>: Disposable, CustomStringConvertible {
+     }
+ 
+     var subscriberDescription: String {
+-        os_unfair_lock_lock(&self.lock)
++        self.lock.lock()
+         let result = "Subscriber { next: \(self.next == nil ? "nil" : "hasValue"), error: \(self.error == nil ? "nil" : "hasValue"), completed: \(self.completed == nil ? "nil" : "hasValue"), disposable: \(self.subscriberHoldsDisposable ? "hasValue" : "nil"), terminated: \(self.terminated) }"
+-        os_unfair_lock_unlock(&self.lock)
++        self.lock.unlock()
+         return result
+     }
+ 
+     var description: String {
+-        os_unfair_lock_lock(&self.lock)
++        self.lock.lock()
+         let result = "SubscriberDisposable { disposable: \(self.handleDisposed ? "nil" : "hasValue") }"
+-        os_unfair_lock_unlock(&self.lock)
++        self.lock.unlock()
+         return result
+     }
+ 
+     func assignDisposable(_ disposable: Disposable) -> Disposable {
+         var dispose = false
+-        os_unfair_lock_lock(&self.lock)
++        self.lock.lock()
+         if self.terminated {
+             dispose = true
+         } else {
+@@ -74,7 +74,7 @@ final class SubscriberCore<T, E>: Disposable, CustomStringConvertible {
+             self.subscriberHoldsDisposable = true
+             self.handleHoldsDisposable = true
+         }
+-        os_unfair_lock_unlock(&self.lock)
++        self.lock.unlock()
+ 
+         if dispose {
+             disposable.dispose()
+@@ -86,7 +86,7 @@ final class SubscriberCore<T, E>: Disposable, CustomStringConvertible {
+     func dispose() {
+         var disposeItem: Disposable?
+         var subscriberAlive = false
+-        os_unfair_lock_lock(&self.lock)
++        self.lock.lock()
+         if !self.handleDisposed {
+             self.handleDisposed = true
+             subscriberAlive = self.subscriberAlive
+@@ -101,7 +101,7 @@ final class SubscriberCore<T, E>: Disposable, CustomStringConvertible {
+                 }
+             }
+         }
+-        os_unfair_lock_unlock(&self.lock)
++        self.lock.unlock()
+ 
+         if let disposeItemValue = disposeItem {
+             disposeItem = nil
+@@ -110,11 +110,11 @@ final class SubscriberCore<T, E>: Disposable, CustomStringConvertible {
+         if subscriberAlive {
+             self.markTerminatedWithoutDisposal()
+             
+-            os_unfair_lock_lock(&self.lock)
++            self.lock.lock()
+             self.disposingWithSubscriber = false
+             let deferredSubscriberDeinit = self.deferredSubscriberDeinit
+             self.deferredSubscriberDeinit = false
+-            os_unfair_lock_unlock(&self.lock)
++            self.lock.unlock()
+             
+             if deferredSubscriberDeinit {
+                 var resources = self.takeSubscriberResources()
+@@ -125,7 +125,7 @@ final class SubscriberCore<T, E>: Disposable, CustomStringConvertible {
+ 
+     private func releaseHandleDisposable() {
+         var freeDisposable: Disposable?
+-        os_unfair_lock_lock(&self.lock)
++        self.lock.lock()
+         if self.handleHoldsDisposable {
+             self.handleHoldsDisposable = false
+             if !self.subscriberHoldsDisposable {
+@@ -133,7 +133,7 @@ final class SubscriberCore<T, E>: Disposable, CustomStringConvertible {
+                 self.disposable = nil
+             }
+         }
+-        os_unfair_lock_unlock(&self.lock)
++        self.lock.unlock()
+ 
+         if let freeDisposableValue = freeDisposable {
+             withExtendedLifetime(freeDisposableValue, {
+@@ -157,10 +157,10 @@ final class SubscriberCore<T, E>: Disposable, CustomStringConvertible {
+     func takeSubscriberResources() -> SubscriberResources<T, E>? {
+         var resources = SubscriberResources<T, E>()
+         
+-        os_unfair_lock_lock(&self.lock)
++        self.lock.lock()
+         if self.disposingWithSubscriber {
+             self.deferredSubscriberDeinit = true
+-            os_unfair_lock_unlock(&self.lock)
++            self.lock.unlock()
+             return nil
+         }
+         self.subscriberAlive = false
+@@ -177,7 +177,7 @@ final class SubscriberCore<T, E>: Disposable, CustomStringConvertible {
+         self.error = nil
+         resources.completed = self.completed
+         self.completed = nil
+-        os_unfair_lock_unlock(&self.lock)
++        self.lock.unlock()
+         
+         return resources
+     }
+@@ -189,7 +189,7 @@ final class SubscriberCore<T, E>: Disposable, CustomStringConvertible {
+         var error: ((E) -> Void)?
+         var completed: (() -> Void)?
+ 
+-        os_unfair_lock_lock(&self.lock)
++        self.lock.lock()
+         if !self.terminated {
+             self.terminated = true
+             next = self.next
+@@ -205,7 +205,7 @@ final class SubscriberCore<T, E>: Disposable, CustomStringConvertible {
+         keepAliveObjects = self.keepAliveObjects
+         self.keepAliveObjects = nil
+ 
+-        os_unfair_lock_unlock(&self.lock)
++        self.lock.unlock()
+ 
+         if next != nil {
+             next = nil
+@@ -234,11 +234,11 @@ final class SubscriberCore<T, E>: Disposable, CustomStringConvertible {
+ 
+     func putNext(_ next: T) {
+         var action: ((T) -> Void)! = nil
+-        os_unfair_lock_lock(&self.lock)
++        self.lock.lock()
+         if !self.terminated {
+             action = self.next
+         }
+-        os_unfair_lock_unlock(&self.lock)
++        self.lock.unlock()
+ 
+         if action != nil {
+             action(next)
+@@ -254,7 +254,7 @@ final class SubscriberCore<T, E>: Disposable, CustomStringConvertible {
+         var next: ((T) -> Void)?
+         var completed: (() -> Void)?
+ 
+-        os_unfair_lock_lock(&self.lock)
++        self.lock.lock()
+         if !self.terminated {
+             action = self.error
+             next = self.next
+@@ -267,7 +267,7 @@ final class SubscriberCore<T, E>: Disposable, CustomStringConvertible {
+         }
+         keepAliveObjects = self.keepAliveObjects
+         self.keepAliveObjects = nil
+-        os_unfair_lock_unlock(&self.lock)
++        self.lock.unlock()
+ 
+         if next != nil {
+             next = nil
+@@ -302,7 +302,7 @@ final class SubscriberCore<T, E>: Disposable, CustomStringConvertible {
+         var error: ((E) -> Void)?
+         var completed: (() -> Void)?
+ 
+-        os_unfair_lock_lock(&self.lock)
++        self.lock.lock()
+         if !self.terminated {
+             action = self.completed
+             next = self.next
+@@ -317,7 +317,7 @@ final class SubscriberCore<T, E>: Disposable, CustomStringConvertible {
+         }
+         keepAliveObjects = self.keepAliveObjects
+         self.keepAliveObjects = nil
+-        os_unfair_lock_unlock(&self.lock)
++        self.lock.unlock()
+ 
+         if let next = next {
+             withExtendedLifetime(next, {})
+@@ -346,12 +346,12 @@ final class SubscriberCore<T, E>: Disposable, CustomStringConvertible {
+     }
+ 
+     func keepAlive(_ object: AnyObject) {
+-        os_unfair_lock_lock(&self.lock)
++        self.lock.lock()
+         if self.keepAliveObjects == nil {
+             self.keepAliveObjects = []
+         }
+         self.keepAliveObjects?.append(object)
+-        os_unfair_lock_unlock(&self.lock)
++        self.lock.unlock()
+     }
+ }
+ 
+diff --git a/submodules/SSignalKit/SwiftSignalKit2/Source/ThreadPool.swift b/submodules/SSignalKit/SwiftSignalKit2/Source/ThreadPool.swift
+index db2b280..6fc081b 100644
+--- a/submodules/SSignalKit/SwiftSignalKit2/Source/ThreadPool.swift
++++ b/submodules/SSignalKit/SwiftSignalKit2/Source/ThreadPool.swift
+@@ -64,7 +64,10 @@ private let threadPoolCurrentKey: pthread_key_t = {
+     return key
+ }()
+ 
+-@objc public final class ThreadPool: NSObject {
++#if canImport(ObjectiveC)
++@objc
++#endif
++public final class ThreadPool: NSObject {
+     private let threadCount: Int
+     private let threadPriority: Double
+     private let idleTimeout: Double
+@@ -77,9 +80,11 @@ private let threadPoolCurrentKey: pthread_key_t = {
+     private var waitingThreads: Int = 0
+     private var signaledThreads: Int = 0
+     
++    #if canImport(ObjectiveC)
+     @objc class func threadEntryPoint(_ threadPool: ThreadPool) {
+         threadPool.threadMain()
+     }
++    #endif
+     
+     public convenience init(threadCount: Int, threadPriority: Double) {
+         self.init(threadCount: threadCount, threadPriority: threadPriority, idleTimeout: 10.0)
+@@ -94,7 +99,15 @@ private let threadPoolCurrentKey: pthread_key_t = {
+         self.mutex = pthread_mutex_t()
+         self.condition = pthread_cond_t()
+         pthread_mutex_init(&self.mutex, nil)
++        #if os(Linux)
++        var attributes = pthread_condattr_t()
++        pthread_condattr_init(&attributes)
++        pthread_condattr_setclock(&attributes, CLOCK_MONOTONIC)
++        pthread_cond_init(&self.condition, &attributes)
++        pthread_condattr_destroy(&attributes)
++        #else
+         pthread_cond_init(&self.condition, nil)
++        #endif
+         
+         super.init()
+     }
+@@ -128,7 +141,16 @@ private let threadPoolCurrentKey: pthread_key_t = {
+             var timedOut = false
+             while self.queues.isEmpty && !timedOut {
+                 self.waitingThreads += 1
++                #if os(Linux)
++                var deadline = timespec()
++                clock_gettime(CLOCK_MONOTONIC, &deadline)
++                let nanos = deadline.tv_nsec + idleTimeout.tv_nsec
++                deadline.tv_sec += idleTimeout.tv_sec + nanos / 1_000_000_000
++                deadline.tv_nsec = nanos % 1_000_000_000
++                let result = pthread_cond_timedwait(&self.condition, &self.mutex, &deadline)
++                #else
+                 let result = pthread_cond_timedwait_relative_np(&self.condition, &self.mutex, &idleTimeout)
++                #endif
+                 self.waitingThreads -= 1
+                 if self.signaledThreads > 0 {
+                     self.signaledThreads -= 1
+@@ -153,9 +175,13 @@ private let threadPoolCurrentKey: pthread_key_t = {
+             
+             if let current = task {
+                 task = nil
++                #if os(Linux)
++                current.execute()
++                #else
+                 autoreleasepool {
+                     current.execute()
+                 }
++                #endif
+             }
+             
+             pthread_mutex_lock(&self.mutex)
+@@ -186,8 +212,12 @@ private let threadPoolCurrentKey: pthread_key_t = {
+     
+     private func spawnThreads(_ count: Int) {
+         for _ in 0 ..< count {
++            #if os(Linux)
++            let thread = Thread { self.threadMain() }
++            #else
+             let thread = Thread(target: ThreadPool.self, selector: #selector(ThreadPool.threadEntryPoint(_:)), object: self)
+             thread.threadPriority = self.threadPriority
++            #endif
+             thread.start()
+         }
+     }
+diff --git a/submodules/SSignalKit/SwiftSignalKit2/Source/Timer.swift b/submodules/SSignalKit/SwiftSignalKit2/Source/Timer.swift
+index 58f9f33..e46bcfb 100644
+--- a/submodules/SSignalKit/SwiftSignalKit2/Source/Timer.swift
++++ b/submodules/SSignalKit/SwiftSignalKit2/Source/Timer.swift
+@@ -1,7 +1,7 @@
+ import Foundation
+ 
+ public final class Timer {
+-    private var lock = os_unfair_lock()
++    private var lock = SignalMutex()
+     private var timer: DispatchSourceTimer?
+     private let timeout: Double
+     private let `repeat`: Bool
+@@ -39,10 +39,10 @@ public final class Timer {
+             }
+         })
+         
+-        os_unfair_lock_lock(&self.lock)
++        self.lock.lock()
+         var previousTimer = self.timer
+         self.timer = timer
+-        os_unfair_lock_unlock(&self.lock)
++        self.lock.unlock()
+         
+         if let previousTimerValue = previousTimer {
+             previousTimer = nil
+@@ -61,10 +61,10 @@ public final class Timer {
+     }
+     
+     public func invalidate() {
+-        os_unfair_lock_lock(&self.lock)
++        self.lock.lock()
+         let timer = self.timer
+         self.timer = nil
+-        os_unfair_lock_unlock(&self.lock)
++        self.lock.unlock()
+         
+         timer?.cancel()
+     }
+diff --git a/submodules/SSignalKit/SwiftSignalKit2/Source/ValuePipe.swift b/submodules/SSignalKit/SwiftSignalKit2/Source/ValuePipe.swift
+index ebc390d..330cafe 100644
+--- a/submodules/SSignalKit/SwiftSignalKit2/Source/ValuePipe.swift
++++ b/submodules/SSignalKit/SwiftSignalKit2/Source/ValuePipe.swift
+@@ -1,7 +1,7 @@
+ import Foundation
+ 
+ public final class ValuePipe<T> {
+-    private var lock = os_unfair_lock()
++    private var lock = SignalMutex()
+     private let subscribers = Bag<(T) -> Void>()
+     
+     public init() {
+@@ -10,11 +10,11 @@ public final class ValuePipe<T> {
+     public func signal() -> Signal<T, NoError> {
+         return Signal { [weak self] subscriber in
+             if let strongSelf = self {
+-                os_unfair_lock_lock(&strongSelf.lock)
++                strongSelf.lock.lock()
+                 let index = strongSelf.subscribers.add { next in
+                     subscriber.putNext(next)
+                 }
+-                os_unfair_lock_unlock(&strongSelf.lock)
++                strongSelf.lock.unlock()
+                 
+                 return ActionDisposable { [weak strongSelf] in
+                     if let strongSelf = strongSelf {
+@@ -28,18 +28,18 @@ public final class ValuePipe<T> {
+     }
+     
+     private func removeSubscriber(_ index: Bag<(T) -> Void>.Index) {
+-        os_unfair_lock_lock(&self.lock)
++        self.lock.lock()
+         let item = self.subscribers.get(index)
+         self.subscribers.remove(index)
+-        os_unfair_lock_unlock(&self.lock)
++        self.lock.unlock()
+         
+         withExtendedLifetime(item, {})
+     }
+     
+     public func putNext(_ next: T) {
+-        os_unfair_lock_lock(&self.lock)
++        self.lock.lock()
+         let items = self.subscribers.copyItems()
+-        os_unfair_lock_unlock(&self.lock)
++        self.lock.unlock()
+         
+         for f in items {
+             f(next)
+diff --git a/submodules/SSignalKit/Tests/SwiftSignalKitTests/ConcurrencyTests.swift b/submodules/SSignalKit/Tests/SwiftSignalKitTests/ConcurrencyTests.swift
+new file mode 100644
+index 0000000..312eaf9
+--- /dev/null
++++ b/submodules/SSignalKit/Tests/SwiftSignalKitTests/ConcurrencyTests.swift
+@@ -0,0 +1,38 @@
++import XCTest
++@testable import SwiftSignalKit
++
++final class ConcurrencyTests: XCTestCase {
++    func testConcurrentDisposeRunsOnce() {
++        let calls = Atomic(value: 0)
++        let disposable = ActionDisposable { _ = calls.modify { $0 + 1 } }
++        DispatchQueue.concurrentPerform(iterations: 1000) { _ in disposable.dispose() }
++        XCTAssertEqual(calls.with { $0 }, 1)
++    }
++
++    func testMainQueueIdentity() {
++        let done = expectation(description: "main")
++        let main = Queue.mainQueue()
++        DispatchQueue.global().async {
++            XCTAssertFalse(main.isCurrent())
++            main.async {
++                XCTAssertTrue(main.isCurrent())
++                done.fulfill()
++            }
++        }
++        wait(for: [done], timeout: 3)
++    }
++
++    func testWorkerExpiresAndRestarts() {
++        let pool = ThreadPool(threadCount: 1, threadPriority: 0.5, idleTimeout: 0.05)
++        for _ in 0..<2 {
++            let done = expectation(description: "task")
++            pool.addTask(ThreadPoolTask { _ in done.fulfill() })
++            wait(for: [done], timeout: 3)
++            let limit = Date().addingTimeInterval(2)
++            while pool.liveThreadCount != 0 && Date() < limit {
++                Thread.sleep(forTimeInterval: 0.01)
++            }
++            XCTAssertEqual(pool.liveThreadCount, 0)
++        }
++    }
++}

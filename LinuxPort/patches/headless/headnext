@@ -1,0 +1,6 @@
+set -eu
+cd /work/ios/submodules
+cp /log/Signals.swift /log/PortableAPI.swift MtProtoKit/Linux/
+cp /log/LinuxKDF.swift CryptoUtils/Linux/
+touch MtProtoKit/Package.swift CryptoUtils/Package.swift
+bash /log/headbuild

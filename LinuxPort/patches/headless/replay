@@ -1,0 +1,6 @@
+set -eu
+cd /work/ios/submodules
+cp /log/PortTests.swift MtProtoKit/LinuxTests/
+bash /log/headfinal
+python3 /log/headcli.py
+bash /log/headlink || { test "$?" = 2 && test -x /build/core-linux-deps/aarch64-unknown-linux-gnu/debug/LinuxDialogs; }

@@ -1,5 +1,4 @@
 import Foundation
-import CoreGraphics
 
 final class HeadlessPlatform: PlatformServicing {
     let workspace: PlatformWorkspace = HeadlessWorkspace()
@@ -44,8 +43,8 @@ private final class HeadlessWorkspace: PlatformWorkspace, PlatformAccessibility 
     func activateFileViewerSelecting(_ urls: [URL]) {}
     func urlForApplication(withBundleIdentifier bundleIdentifier: String) -> URL? { return nil }
     func urlForApplication(toOpen url: URL) -> URL? { return nil }
-    func iconImage(forFile path: String, pixelSize: CGSize) -> CGImage? { return nil }
-    func iconImage(forFileExtension fileExtension: String, pixelSize: CGSize) -> CGImage? { return nil }
+    func iconImage(forFile path: String, pixelSize: CGSize) -> PlatformBitmap? { return nil }
+    func iconImage(forFileExtension fileExtension: String, pixelSize: CGSize) -> PlatformBitmap? { return nil }
     func recycle(_ urls: [URL], completion: (([URL: URL], Error?) -> Void)?) { completion?([:], CocoaError(.featureUnsupported)) }
     func launchApplication(at url: URL, activates: Bool, addsToRecentItems: Bool) {}
     func observe(_ event: PlatformWorkspaceEvent, _ handler: @escaping () -> Void) -> PlatformObservation { return PlatformBlockObservation({}) }
@@ -136,7 +135,7 @@ public final class MemoryPasteboard: PlatformPasteboard {
         return !urls.isEmpty
     }
 
-    public func write(fileURLs: [URL], images: [CGImage]) -> Bool { writeFileURLs(fileURLs) }
+    public func write(fileURLs: [URL], images: [PlatformBitmap]) -> Bool { writeFileURLs(fileURLs) }
 }
 
 private final class HeadlessScreens: PlatformScreens {

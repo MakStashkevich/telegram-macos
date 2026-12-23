@@ -1,0 +1,20 @@
+set -eu
+cd /work/ios/submodules/TelegramCore
+mkdir -p CLI
+cp /log/dialogs.swift CLI/main.swift
+python3 - <<'PY'
+from pathlib import Path
+p=Path('Package.swift')
+t=p.read_text()
+if 'LinuxDialogs' not in t:
+ t=t.replace('        .testTarget(','''        .executableTarget(name:"LinuxDialogs", dependencies:["TelegramCore",.product(name:"TelegramApi",package:"TelegramApi")],path:"CLI"),
+        .testTarget(''')
+ p.write_text(t)
+PY
+export CC=/usr/bin/clang-17
+sed 's/swift build/swift build --product LinuxDialogs/' /log/core-deps|bash -e
+t=$(realpath /build/core-linux-deps/*/debug/LinuxDialogs)
+readelf -Wl "$t" >/log/core-dialogs.elf
+if grep -E 'RWE|RW E' /log/core-dialogs.elf;then exit 1;fi
+"$t" --self-test
+"$t"

@@ -1,0 +1,9 @@
+set -eu
+cd /work/ios/submodules/$1
+export CC=/usr/bin/clang-17
+p=/build/linux-$1
+swift build --build-tests -j 4 -Xswiftc -use-ld=lld --scratch-path "$p"
+t=$(realpath "$p"/debug/*.xctest)
+readelf -Wl "$t" > /log/$1.elf
+if grep -E 'RWE|RW E' /log/$1.elf;then exit 1;fi
+"$t"

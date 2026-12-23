@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Telegram Loom (Linux test)
+Exec=/opt/loom-test/telegram-loom
+Icon=telegram
+Terminal=false
+Categories=Network;InstantMessaging;

@@ -1,0 +1,2 @@
+cd /work/ios/submodules
+swift build -Xswiftc -use-ld=lld --disable-index-store -Xcc -USQLCIPHER_CRYPTO_CC -Xcc -DSQLCIPHER_CRYPTO_OPENSSL -Xlinker -lcrypto --package-path TelegramCore --scratch-path /build/core-linux-deps -j 4

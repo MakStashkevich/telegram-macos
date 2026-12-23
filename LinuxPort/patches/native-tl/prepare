@@ -1,0 +1,15 @@
+#!/bin/bash
+# Run only inside loom-linux-check against its isolated copy.
+set -eu
+cd /work/ios/submodules/TelegramApi
+test -f /src/submodules/telegram-ios/submodules/TelegramApi/ObjC/Sources/TLEngine.m
+python3 /log/tlprep.py
+patch -p1 < /log/buffer1620.patch
+cp /log/Portable.swift Sources/
+cp Tests/{*WireTests,Golden*,ApiDescription*,Generic*,Inline*,Leading*,Logger*,NoPaid*,ParseFailure*,Wallet*,SchemaFixtureRecords,SwiftPMGenerated/*}.swift WireTests/
+for t in AccessorProbeTests LeakTests;do
+    sed s/TelegramApiObjC/CSchema/g Tests/$t.swift >WireTests/$t.swift
+done
+bash /log/tlbuild
+bash /log/mtprep
+bash /log/netprep

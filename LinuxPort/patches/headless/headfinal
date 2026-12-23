@@ -1,0 +1,3 @@
+set -eu
+cp /log/Connectivity.swift /work/ios/submodules/MtProtoKit/Linux/
+bash /log/serviceprep
