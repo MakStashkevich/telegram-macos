@@ -1,5 +1,7 @@
 # Telegram Loom on Ubuntu ARM64
 
+[Environment setup and build prerequisites](LinuxPort/SETUP.md)
+
 I ran a read-only client on Ubuntu with QR sign-in, a saved session, chats and message history. The original Cocoa controllers still do not build on Linux. [What worked, where I stopped and why](LinuxPort/README.md).
 
 ---

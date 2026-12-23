@@ -1,5 +1,7 @@
 # Telegram Loom on Ubuntu ARM64
 
+[Environment setup and build prerequisites](SETUP.md)
+
 I wanted to know how much of the macOS client could run on Linux with the same Loom documents and Swift controllers. I got as far as a read-only client on Ubuntu 24.04 ARM64 under X11. The last window I ran used LoomSplit. I never got the original three chat modules linked into that window.
 
 ## What ran
